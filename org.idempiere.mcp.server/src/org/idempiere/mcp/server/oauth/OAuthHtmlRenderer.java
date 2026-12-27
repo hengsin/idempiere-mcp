@@ -76,9 +76,13 @@ public class OAuthHtmlRenderer {
         resp.setStatus(statusCode);
         resp.setContentType("text/html; charset=UTF-8");
         resp.setCharacterEncoding("UTF-8");
+        // TODO(security): form-action is intentionally omitted from CSP on OAuth authorize/consent pages
+        // because Chromium enforces form-action against 302 redirects returned from POST forms, which
+        // blocks legitimate cross-origin redirects to verified OAuth client redirect_uris (e.g. loopback
+        // ephemeral ports or custom desktop schemes) and external OIDC IdP authorization endpoints.
         resp.setHeader("Content-Security-Policy",
                 "default-src 'self'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'; "
-                + "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+                + "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
         resp.setHeader("X-Frame-Options", "DENY");
         resp.setHeader("X-Content-Type-Options", "nosniff");
         resp.setHeader("Referrer-Policy", "no-referrer");

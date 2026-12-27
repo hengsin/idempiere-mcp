@@ -59,8 +59,12 @@ import org.compiere.util.Util;
  */
 public class IdempiereContextResolver {
 
-    /** Matches {@code com.trekglobal.idempiere.rest.api.v1.auth.impl.AuthServiceImpl.ROLE_TYPES_WEBSERVICE}. */
-    public static final String ROLE_TYPES_WEBSERVICE = "NULL,WS";
+    /** Default allowed role types for MCP OAuth (Normal/NULL, Web Service, System Support). */
+    public static final String DEFAULT_ROLE_TYPES = "NULL,WS,SS";
+
+    public static String getAllowedRoleTypes() {
+        return org.idempiere.mcp.server.config.McpConfig.get("MCP_ALLOWED_ROLE_TYPES", DEFAULT_ROLE_TYPES);
+    }
 
     private static final CLogger log = CLogger.getCLogger(IdempiereContextResolver.class);
 
@@ -110,7 +114,7 @@ public class IdempiereContextResolver {
         ServerContext.setCurrentInstance(ctx);
         try {
             Login login = new Login(ctx);
-            KeyNamePair[] clients = login.getClients(userName.trim(), password, ROLE_TYPES_WEBSERVICE);
+            KeyNamePair[] clients = login.getClients(userName.trim(), password, getAllowedRoleTypes());
             if (clients == null || clients.length == 0) {
                 return List.of();
             }
@@ -141,10 +145,15 @@ public class IdempiereContextResolver {
         try {
             boolean useEmail = MSysConfig.getBooleanValue(MSysConfig.USE_EMAIL_FOR_LOGIN, false);
             String userCol = useEmail ? "u.EMail" : "u.Name";
+            String whereRoleType = MRole.getWhereRoleType(getAllowedRoleTypes(), "r");
             StringBuilder sql = new StringBuilder();
             sql.append("SELECT DISTINCT c.AD_Client_ID, c.Name ")
                .append("FROM AD_Client c ")
-               .append("INNER JOIN AD_Role r ON (r.AD_Client_ID=c.AD_Client_ID AND r.IsActive='Y' AND (r.RoleType IS NULL OR r.RoleType='WS')) ")
+               .append("INNER JOIN AD_Role r ON (r.AD_Client_ID=c.AD_Client_ID AND r.IsActive='Y'");
+            if (!Util.isEmpty(whereRoleType, true)) {
+                sql.append(" AND ").append(whereRoleType);
+            }
+            sql.append(") ")
                .append("INNER JOIN AD_User_Roles ur ON (ur.AD_Role_ID=r.AD_Role_ID AND ur.IsActive='Y') ")
                .append("INNER JOIN AD_User u ON (u.AD_User_ID=ur.AD_User_ID AND u.IsActive='Y') ")
                .append("WHERE c.IsActive='Y' AND ").append(userCol).append("=? ");
@@ -187,7 +196,7 @@ public class IdempiereContextResolver {
             }
             Login login = new Login(ctx);
             KeyNamePair[] roles = login.getRoles(userName, new KeyNamePair(client.getAD_Client_ID(), client.getName()),
-                    ROLE_TYPES_WEBSERVICE);
+                    getAllowedRoleTypes());
             List<Option> result = new ArrayList<>();
             if (roles != null) {
                 for (KeyNamePair r : roles) {
@@ -463,7 +472,7 @@ public class IdempiereContextResolver {
         }
         Login login = new Login(ctx);
         KeyNamePair[] roles = login.getRoles(userName, new KeyNamePair(client.getAD_Client_ID(), client.getName()),
-                ROLE_TYPES_WEBSERVICE);
+                getAllowedRoleTypes());
         if (roles == null) {
             return false;
         }

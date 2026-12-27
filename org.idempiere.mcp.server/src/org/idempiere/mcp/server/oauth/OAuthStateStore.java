@@ -40,6 +40,8 @@ import org.adempiere.base.Service;
 import org.idempiere.distributed.ICacheService;
 import org.idempiere.mcp.server.config.McpConfig;
 
+import com.google.gson.Gson;
+
 /**
  * Cluster-safe ephemeral store for OAuth 2.1 authorization codes, pending browser login/OIDC flows,
  * and sliding-window rate limiting. Backed by iDempiere's {@link ICacheService} (Hazelcast in clusters)
@@ -53,10 +55,11 @@ public class OAuthStateStore {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final Base64.Encoder BASE64_URL_ENC = Base64.getUrlEncoder().withoutPadding();
+    private static final Gson GSON = new Gson();
 
-    private static final Map<String, PendingAuthFlow> FALLBACK_FLOWS = new ConcurrentHashMap<>();
+    private static final Map<String, String> FALLBACK_FLOWS = new ConcurrentHashMap<>();
     private static final Map<String, String> FALLBACK_OIDC_STATES = new ConcurrentHashMap<>();
-    private static final Map<String, AuthorizationCodeRecord> FALLBACK_AUTH_CODES = new ConcurrentHashMap<>();
+    private static final Map<String, String> FALLBACK_AUTH_CODES = new ConcurrentHashMap<>();
     private static final Map<String, RateBucket> RATE_BUCKETS = new ConcurrentHashMap<>();
     private static final AtomicInteger WRITE_COUNTER = new AtomicInteger(0);
 
@@ -130,7 +133,7 @@ public class OAuthStateStore {
         }
     }
 
-    private static Map<String, PendingAuthFlow> flowMap() {
+    private static Map<String, String> flowMap() {
         try {
             ICacheService cache = Service.locator().locate(ICacheService.class).getService();
             if (cache != null) {
@@ -153,7 +156,7 @@ public class OAuthStateStore {
         return FALLBACK_OIDC_STATES;
     }
 
-    private static Map<String, AuthorizationCodeRecord> authCodeMap() {
+    private static Map<String, String> authCodeMap() {
         try {
             ICacheService cache = Service.locator().locate(ICacheService.class).getService();
             if (cache != null) {
@@ -190,7 +193,7 @@ public class OAuthStateStore {
         if (flow.expiresAtEpochSec <= 0) {
             flow.expiresAtEpochSec = Instant.now().getEpochSecond() + McpConfig.getFlowTtlSeconds();
         }
-        flowMap().put(flow.flowId, flow);
+        flowMap().put(flow.flowId, GSON.toJson(flow));
         if (flow.oidcState != null) {
             oidcStateMap().put(flow.oidcState, flow.flowId);
         }
@@ -201,13 +204,20 @@ public class OAuthStateStore {
         if (flowId == null || flowId.isBlank()) {
             return null;
         }
-        Map<String, PendingAuthFlow> map = flowMap();
-        PendingAuthFlow flow = map.get(flowId);
-        if (flow == null) {
+        String raw = flowMap().get(flowId);
+        if (raw == null) {
             return null;
         }
-        if (flow.isExpired()) {
+        PendingAuthFlow flow;
+        try {
+            flow = GSON.fromJson(raw, PendingAuthFlow.class);
+        } catch (Exception e) {
+            flowMap().remove(flowId);
+            return null;
+        }
+        if (flow == null || flow.isExpired()) {
             removeFlow(flow);
+            flowMap().remove(flowId);
             return null;
         }
         return flow;
@@ -240,7 +250,7 @@ public class OAuthStateStore {
         String code = generateRandomToken(32);
         record.code = code;
         record.expiresAtEpochSec = Instant.now().getEpochSecond() + McpConfig.getAuthCodeTtlSeconds();
-        authCodeMap().put(code, record);
+        authCodeMap().put(code, GSON.toJson(record));
         maybeSweep();
         return code;
     }
@@ -252,11 +262,19 @@ public class OAuthStateStore {
         if (code == null || code.isBlank()) {
             return null;
         }
-        AuthorizationCodeRecord rec = authCodeMap().remove(code);
-        if (rec == null || rec.isExpired()) {
+        String raw = authCodeMap().remove(code);
+        if (raw == null) {
             return null;
         }
-        return rec;
+        try {
+            AuthorizationCodeRecord rec = GSON.fromJson(raw, AuthorizationCodeRecord.class);
+            if (rec == null || rec.isExpired()) {
+                return null;
+            }
+            return rec;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
@@ -280,9 +298,23 @@ public class OAuthStateStore {
         if (WRITE_COUNTER.incrementAndGet() % 64 != 0) {
             return;
         }
-        Map<String, PendingAuthFlow> flows = flowMap();
-        flows.entrySet().removeIf(e -> e.getValue() == null || e.getValue().isExpired());
-        Map<String, AuthorizationCodeRecord> codes = authCodeMap();
-        codes.entrySet().removeIf(e -> e.getValue() == null || e.getValue().isExpired());
+        Map<String, String> flows = flowMap();
+        flows.entrySet().removeIf(e -> {
+            try {
+                PendingAuthFlow f = GSON.fromJson(e.getValue(), PendingAuthFlow.class);
+                return f == null || f.isExpired();
+            } catch (Exception ex) {
+                return true;
+            }
+        });
+        Map<String, String> codes = authCodeMap();
+        codes.entrySet().removeIf(e -> {
+            try {
+                AuthorizationCodeRecord r = GSON.fromJson(e.getValue(), AuthorizationCodeRecord.class);
+                return r == null || r.isExpired();
+            } catch (Exception ex) {
+                return true;
+            }
+        });
     }
 }

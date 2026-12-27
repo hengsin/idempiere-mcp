@@ -311,7 +311,7 @@ public class OAuthServletHandler {
         flow.browserCookieHash = OAuthStateStore.sha256Base64Url(cookieSecret);
         OAuthStateStore.saveFlow(flow);
 
-        setFlowCookie(req, resp, cookieSecret);
+        setFlowCookie(req, resp, flow.flowId, cookieSecret);
         renderLoginPage(resp, flow, null);
     }
 
@@ -503,7 +503,7 @@ public class OAuthServletHandler {
         String decision = trimToNull(req.getParameter("decision"));
         if (!"approve".equalsIgnoreCase(decision)) {
             OAuthStateStore.removeFlow(flow);
-            clearFlowCookie(req, resp);
+            clearFlowCookie(req, resp, flow.flowId);
             redirectWithError(resp, flow.redirectUri, "access_denied", "The user denied the authorization request", flow.state);
             return;
         }
@@ -538,7 +538,7 @@ public class OAuthServletHandler {
 
             String authCode = OAuthStateStore.createAuthorizationCode(codeRecord);
             OAuthStateStore.removeFlow(flow);
-            clearFlowCookie(req, resp);
+            clearFlowCookie(req, resp, flow.flowId);
 
             StringBuilder target = new StringBuilder(flow.redirectUri);
             target.append(flow.redirectUri.contains("?") ? "&" : "?");
@@ -694,17 +694,32 @@ public class OAuthServletHandler {
     private static PendingAuthFlow validateFlowAndCsrf(HttpServletRequest req) {
         String flowId = trimToNull(req.getParameter("flow_id"));
         String csrf = trimToNull(req.getParameter("csrf_token"));
+        if (flowId == null || csrf == null) {
+            log.warning("OAuth flow validation failed: missing flow_id or csrf_token on " + req.getPathInfo());
+            return null;
+        }
         PendingAuthFlow flow = OAuthStateStore.getFlow(flowId);
-        if (flow == null || csrf == null) {
+        if (flow == null) {
+            log.warning("OAuth flow validation failed: flow not found or expired on " + req.getPathInfo());
             return null;
         }
         if (!OAuthStateStore.constantTimeEquals(flow.csrfToken, csrf)) {
+            log.warning("OAuth flow validation failed: csrf_token mismatch on " + req.getPathInfo());
             return null;
         }
         if (!verifyFlowCookie(req, flow)) {
+            log.warning("OAuth flow validation failed: flow cookie missing or mismatch on " + req.getPathInfo());
             return null;
         }
         return flow;
+    }
+
+    private static String getFlowCookieName(HttpServletRequest req, String flowId) {
+        String prefix = isHttpsRequest(req) ? SECURE_FLOW_COOKIE_NAME : FLOW_COOKIE_NAME;
+        if (flowId != null && flowId.length() >= 8) {
+            return prefix + "_" + flowId.substring(0, 8);
+        }
+        return prefix;
     }
 
     private static boolean verifyFlowCookie(HttpServletRequest req, PendingAuthFlow flow) {
@@ -715,10 +730,14 @@ public class OAuthServletHandler {
         if (cookies == null) {
             return false;
         }
-        String cookieName = isHttpsRequest(req) ? SECURE_FLOW_COOKIE_NAME : FLOW_COOKIE_NAME;
+        String scopedHttp = (flow.flowId != null && flow.flowId.length() >= 8)
+                ? FLOW_COOKIE_NAME + "_" + flow.flowId.substring(0, 8) : FLOW_COOKIE_NAME;
+        String scopedHttps = (flow.flowId != null && flow.flowId.length() >= 8)
+                ? SECURE_FLOW_COOKIE_NAME + "_" + flow.flowId.substring(0, 8) : SECURE_FLOW_COOKIE_NAME;
         for (Cookie c : cookies) {
-            if (cookieName.equals(c.getName()) || FLOW_COOKIE_NAME.equals(c.getName())
-                    || SECURE_FLOW_COOKIE_NAME.equals(c.getName())) {
+            String name = c.getName();
+            if (scopedHttp.equals(name) || scopedHttps.equals(name)
+                    || FLOW_COOKIE_NAME.equals(name) || SECURE_FLOW_COOKIE_NAME.equals(name)) {
                 String val = c.getValue();
                 if (val != null && OAuthStateStore.constantTimeEquals(
                         flow.browserCookieHash, OAuthStateStore.sha256Base64Url(val))) {
@@ -729,9 +748,9 @@ public class OAuthServletHandler {
         return false;
     }
 
-    private static void setFlowCookie(HttpServletRequest req, HttpServletResponse resp, String cookieSecret) {
+    private static void setFlowCookie(HttpServletRequest req, HttpServletResponse resp, String flowId, String cookieSecret) {
         boolean https = isHttpsRequest(req);
-        String name = https ? SECURE_FLOW_COOKIE_NAME : FLOW_COOKIE_NAME;
+        String name = getFlowCookieName(req, flowId);
         StringBuilder header = new StringBuilder();
         header.append(name).append("=").append(cookieSecret);
         header.append("; Path=/");
@@ -742,9 +761,9 @@ public class OAuthServletHandler {
         resp.addHeader("Set-Cookie", header.toString());
     }
 
-    private static void clearFlowCookie(HttpServletRequest req, HttpServletResponse resp) {
+    private static void clearFlowCookie(HttpServletRequest req, HttpServletResponse resp, String flowId) {
         boolean https = isHttpsRequest(req);
-        String name = https ? SECURE_FLOW_COOKIE_NAME : FLOW_COOKIE_NAME;
+        String name = getFlowCookieName(req, flowId);
         StringBuilder header = new StringBuilder();
         header.append(name).append("=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
         if (https) {
