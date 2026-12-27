@@ -21,7 +21,7 @@ This project implements a stateless [Model Context Protocol (MCP)](https://model
   - `idempiere-mcp` includes a built-in OAuth 2.1 Authorization Server (PKCE `S256`, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration, RFC 7009 Token Revocation) and OIDC SSO Broker.
   - To enable OIDC SSO buttons on the MCP login page, configure active `SSO_PrincipalConfig` (`SSO_Provider = OIDC`) records in iDempiere and add `<publicBaseUrl>/mcp/oauth/callback` (e.g., `https://erp.example.com/mcp/oauth/callback`) to your IdP's Allowed Redirect URIs.
   - Tenant-specific `SSO_PrincipalConfig` records (`AD_Client_ID > 0`) are supported via `?tenant=<LoginPrefix>` on the MCP endpoint URL (e.g., `https://erp.example.com/mcp/sso/?tenant=acme`).
-  - After authenticating (via OIDC SSO or iDempiere username/password), the user selects their iDempiere Tenant, Role (Web Service / empty role type), Organization, Warehouse, and Language on an explicit consent page, and receives an iDempiere REST JWT + rotating refresh token.
+  - After authenticating (via OIDC SSO or iDempiere username/password), the user selects their iDempiere Tenant, Role (default `NULL,WS,SS` — Normal, Web Service, and System Support role types), Organization, Warehouse, and Language on an explicit consent page, and receives an iDempiere REST JWT + rotating refresh token.
   - **Coexistence with Legacy Auth**:
     - By default (`MCP_DISABLE_LEGACY_AUTH=false`), `/mcp/` supports OAuth 2.1, static `Authorization: Bearer <Token>` headers, **and** legacy `idempiere_auth_create_token` + `_authorization_bearer` side by side (returning HTTP `401` + `WWW-Authenticate` on unauthenticated protected tool/resource calls or expired Bearer tokens).
     - Use **`/mcp/sso/`** for MCP clients that require HTTP `401` on the initial `initialize` handshake while legacy auth remains enabled on `/mcp/`.
@@ -92,6 +92,7 @@ This project implements a stateless [Model Context Protocol (MCP)](https://model
 - `MCP_PUBLIC_URL`: Optional explicit public origin (e.g., `https://erp.example.com`) used in OAuth metadata and OIDC callback URLs behind reverse proxies. Default: derived from request / forwarded headers.
 - `MCP_OAUTH_AUTH_CODE_TTL_SECONDS`: Authorization code lifetime in seconds. Default: `120`.
 - `MCP_OAUTH_FLOW_TTL_SECONDS`: Pending browser login/OIDC flow lifetime in seconds. Default: `600`.
+- `MCP_ALLOWED_ROLE_TYPES`: Comma-separated `AD_Role.RoleType` values selectable during OAuth login (`NULL` allows empty role type). Default: `NULL,WS,SS`.
 - `MCP_OAUTH_ALLOWED_REDIRECT_SCHEMES`: Optional comma-separated allow-list for custom native client URI schemes (in addition to `https` and loopback `http`).
 - `MCP_CORS_ORIGIN`: Access-Control-Allow-Origin header value. Default: `*`.
 - `MCP_HEARTBEAT_INTERVAL_MS`: Interval in milliseconds to send heartbeat (ping) messages. Default: `15000` (15 seconds).

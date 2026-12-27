@@ -157,7 +157,8 @@ public class OAuthServletHandler {
     public static void handleOptions(HttpServletRequest req, HttpServletResponse resp) {
         setCorsHeaders(resp);
         resp.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        resp.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+        resp.setHeader("Access-Control-Allow-Headers",
+                "Content-Type, Authorization, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id, Last-Event-ID, x-mcp-header");
         resp.setStatus(HttpServletResponse.SC_OK);
     }
 
@@ -815,6 +816,7 @@ public class OAuthServletHandler {
 
     private static void writeOAuthError(HttpServletResponse resp, int status, String error, String description)
             throws IOException {
+        log.warning("MCP OAuth error response: status=" + status + ", error=" + error + ", desc=" + description);
         JsonObject json = new JsonObject();
         json.addProperty("error", error);
         if (description != null) {

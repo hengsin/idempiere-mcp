@@ -147,10 +147,12 @@ public class McpServiceImpl implements IMcpService {
                 if (McpServlet.LEGACY_MCP_PROTOCOL_VERSION.equals(protocolVersion)) {
                         result.add("serverInfo", serverInfo);                        
                 } else {
+                        result.add("supportedVersions", supportedVersions.deepCopy());
                         JsonObject meta = new JsonObject();
                         meta.add("io.modelcontextprotocol/serverInfo", serverInfo);
                         result.add("_meta", meta);
-                        result.addProperty("ttlMs",3600000);
+                        result.addProperty("ttlMs", 3600000);
+                        result.addProperty("cacheScope", "public");
                 }
 
                 return createSuccess(id, result);

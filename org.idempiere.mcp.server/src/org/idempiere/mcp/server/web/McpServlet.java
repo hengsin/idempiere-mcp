@@ -143,7 +143,8 @@ public class McpServlet extends HttpServlet {
 
 	private String extractHeaderToken(HttpServletRequest req) {
 		String authHeader = req.getHeader(HEADER_AUTHORIZATION);
-		if (authHeader != null && authHeader.startsWith(PREFIX_BEARER)) {
+		if (authHeader != null && authHeader.length() > PREFIX_BEARER.length()
+				&& authHeader.regionMatches(true, 0, PREFIX_BEARER, 0, PREFIX_BEARER.length())) {
 			String token = authHeader.substring(PREFIX_BEARER.length()).trim();
 			if (!Util.isEmpty(token, true))
 				return token;
@@ -171,6 +172,10 @@ public class McpServlet extends HttpServlet {
 	}
 
 	private void sendUnauthorized(HttpServletRequest req, HttpServletResponse resp, String errorCode, String errorDescription) {
+		log.warning("MCP 401 Unauthorized: path=" + req.getPathInfo()
+				+ ", error=" + (errorCode != null ? errorCode : "unauthorized")
+				+ ", hasAuthHeader=" + (req.getHeader(HEADER_AUTHORIZATION) != null)
+				+ ", desc=" + errorDescription);
 		String origin = McpConfig.resolvePublicOrigin(req);
 		boolean ssoAlias = isSsoAlias(req);
 		String tenant = req.getParameter("tenant");
@@ -259,7 +264,7 @@ public class McpServlet extends HttpServlet {
 		resp.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
 		resp.setHeader("Access-Control-Allow-Origin", corsOrigin);
 		resp.setHeader("Access-Control-Expose-Headers",
-				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", WWW-Authenticate, Content-Type");
+				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Mcp-Session-Id, WWW-Authenticate, Content-Type");
 		// Prevent buffering in proxies/reverse proxies
 		resp.setHeader("X-Accel-Buffering", "no");
 	}
@@ -525,9 +530,9 @@ public class McpServlet extends HttpServlet {
 		resp.setHeader("Access-Control-Allow-Origin", corsOrigin);
 		resp.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 		resp.setHeader("Access-Control-Allow-Headers",
-				"Content-Type, Authorization, " + MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", " + X_MCP_HEADER);
+				"Content-Type, Authorization, " + MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Mcp-Session-Id, Last-Event-ID, " + X_MCP_HEADER);
 		resp.setHeader("Access-Control-Expose-Headers",
-				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", WWW-Authenticate, Content-Type");
+				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Mcp-Session-Id, WWW-Authenticate, Content-Type");
 		resp.setStatus(HttpServletResponse.SC_OK);
 	}
 

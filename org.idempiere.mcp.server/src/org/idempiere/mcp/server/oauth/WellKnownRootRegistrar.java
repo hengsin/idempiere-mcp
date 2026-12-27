@@ -196,7 +196,8 @@ public class WellKnownRootRegistrar {
         resp.getHeaders().put("Access-Control-Allow-Origin", McpConfig.getCorsOrigin());
         if (HttpMethod.OPTIONS.is(req.getMethod())) {
             resp.getHeaders().put("Access-Control-Allow-Methods", "GET, OPTIONS");
-            resp.getHeaders().put("Access-Control-Allow-Headers", "Content-Type, Authorization");
+            resp.getHeaders().put("Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, Mcp-Protocol-Version, Mcp-Session-Id");
             resp.setStatus(HttpStatus.OK_200);
             callback.succeeded();
             return true;
