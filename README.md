@@ -17,8 +17,19 @@ This project implements a stateless [Model Context Protocol (MCP)](https://model
 - Run the launch configuration.
 
 # Authentication
-- Create a new Rest Auth Token record. Copy the auto generated Token and use as HTTP Authorization Header (Bearer `<Token>`).
-- Alternatively, use the create_auth_token tool to create authentication token and post as part of the request body (`params.arguments["_authorization_bearer"]`).
+- **OAuth 2.1 & OIDC SSO (Recommended for MCP clients)**:
+  - `idempiere-mcp` includes a built-in OAuth 2.1 Authorization Server (PKCE `S256`, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration, RFC 7009 Token Revocation) and OIDC SSO Broker.
+  - To enable OIDC SSO buttons on the MCP login page, configure active `SSO_PrincipalConfig` (`SSO_Provider = OIDC`) records in iDempiere and add `<publicBaseUrl>/mcp/oauth/callback` (e.g., `https://erp.example.com/mcp/oauth/callback`) to your IdP's Allowed Redirect URIs.
+  - Tenant-specific `SSO_PrincipalConfig` records (`AD_Client_ID > 0`) are supported via `?tenant=<LoginPrefix>` on the MCP endpoint URL (e.g., `https://erp.example.com/mcp/sso/?tenant=acme`).
+  - After authenticating (via OIDC SSO or iDempiere username/password), the user selects their iDempiere Tenant, Role (Web Service / empty role type), Organization, Warehouse, and Language on an explicit consent page, and receives an iDempiere REST JWT + rotating refresh token.
+  - **Coexistence with Legacy Auth**:
+    - By default (`MCP_DISABLE_LEGACY_AUTH=false`), `/mcp/` supports OAuth 2.1, static `Authorization: Bearer <Token>` headers, **and** legacy `idempiere_auth_create_token` + `_authorization_bearer` side by side (returning HTTP `401` + `WWW-Authenticate` on unauthenticated protected tool/resource calls or expired Bearer tokens).
+    - Use **`/mcp/sso/`** for MCP clients that require HTTP `401` on the initial `initialize` handshake while legacy auth remains enabled on `/mcp/`.
+    - Set `MCP_DISABLE_LEGACY_AUTH=true` (in `AD_SysConfig`, env var, or JVM system property) to enforce strict OAuth 2.1 / `Authorization: Bearer` header authentication on `/mcp/` and disable `_authorization_bearer`.
+- **Static REST Auth Token**:
+  - Create a new Rest Auth Token record. Copy the auto generated Token and use as HTTP Authorization Header (`Bearer <Token>`).
+- **Legacy Tool-based Authentication** (when `MCP_DISABLE_LEGACY_AUTH=false`):
+  - Use the `idempiere_auth_create_token` tool to create an authentication token and pass it as `params.arguments["_authorization_bearer"]`.
 
 # Testing with https://github.com/modelcontextprotocol/inspector
 - npx @modelcontextprotocol/inspector
@@ -75,7 +86,13 @@ This project implements a stateless [Model Context Protocol (MCP)](https://model
 - Create record with Message window: https://youtu.be/dutEDBLrbNg
 - Working with server jobs: https://youtu.be/d5yXvsTKSk4
 
-# Environment Variables
+# Environment Variables & SysConfig
+(OAuth settings check `AD_SysConfig` at client 0 first, then environment variables, then JVM system properties.)
+- `MCP_DISABLE_LEGACY_AUTH`: Disable legacy unauthenticated `initialize`/`tools/list`/`idempiere_auth_create_token` and `_authorization_bearer` on `/mcp/`, enforcing strict OAuth 2.1 / Bearer header auth. Default: `false`.
+- `MCP_PUBLIC_URL`: Optional explicit public origin (e.g., `https://erp.example.com`) used in OAuth metadata and OIDC callback URLs behind reverse proxies. Default: derived from request / forwarded headers.
+- `MCP_OAUTH_AUTH_CODE_TTL_SECONDS`: Authorization code lifetime in seconds. Default: `120`.
+- `MCP_OAUTH_FLOW_TTL_SECONDS`: Pending browser login/OIDC flow lifetime in seconds. Default: `600`.
+- `MCP_OAUTH_ALLOWED_REDIRECT_SCHEMES`: Optional comma-separated allow-list for custom native client URI schemes (in addition to `https` and loopback `http`).
 - `MCP_CORS_ORIGIN`: Access-Control-Allow-Origin header value. Default: `*`.
 - `MCP_HEARTBEAT_INTERVAL_MS`: Interval in milliseconds to send heartbeat (ping) messages. Default: `15000` (15 seconds).
 - `MCP_THREAD_POOL_SIZE`: Size of the thread pool for handling requests. Default: `100`.

@@ -8,12 +8,22 @@ Bundle-Vendor: iDempiere.org
 Bundle-RequiredExecutionEnvironment: JavaSE-17
 Automatic-Module-Name: org.idempiere.mcp.server
 Import-Package: com.google.gson;version="[2.9.0,3.0.0)",
+ com.trekglobal.idempiere.rest.api.json,
+ com.trekglobal.idempiere.rest.api.model,
+ com.trekglobal.idempiere.rest.api.v1.jwt,
  javax.servlet;version="[4.0.0,5.0.0)",
  javax.servlet.annotation;version="[4.0.0,5.0.0)",
  javax.servlet.http;version="[4.0.0,5.0.0)",
+ org.eclipse.jetty.http,
+ org.eclipse.jetty.io,
+ org.eclipse.jetty.server,
+ org.eclipse.jetty.server.handler,
+ org.eclipse.jetty.util,
+ org.eclipse.jetty.util.component,
  org.osgi.framework;version="1.3.0"
 Bundle-ActivationPolicy: lazy
 Web-ContextPath: mcp
 Jetty-Environment: ee8
 Require-Bundle: org.adempiere.base;bundle-version="13.0.0"
-Service-Component: OSGI-INF/org.idempiere.mcp.server.core.McpServiceImpl.xml
+Service-Component: OSGI-INF/org.idempiere.mcp.server.core.McpServiceImpl.xml,
+ OSGI-INF/org.idempiere.mcp.server.oauth.WellKnownRootRegistrar.xml
