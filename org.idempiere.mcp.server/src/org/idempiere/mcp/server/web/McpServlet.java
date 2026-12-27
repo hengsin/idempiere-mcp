@@ -45,6 +45,11 @@ import org.adempiere.base.Service;
 import org.compiere.util.CLogger;
 import org.compiere.util.Util;
 import org.idempiere.mcp.server.api.IMcpService;
+import org.idempiere.mcp.server.config.McpConfig;
+import org.idempiere.mcp.server.core.McpExecutorUtils;
+import org.idempiere.mcp.server.oauth.OAuthMetadataBuilder;
+import org.idempiere.mcp.server.oauth.OAuthServletHandler;
+import org.idempiere.mcp.server.oauth.RestTokenIssuer;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -136,20 +141,46 @@ public class McpServlet extends HttpServlet {
 		}
 	}
 
-	private String extractToken(HttpServletRequest req, JsonObject jsonObject) {
+	private String extractHeaderToken(HttpServletRequest req) {
 		String authHeader = req.getHeader(HEADER_AUTHORIZATION);
 		if (authHeader != null && authHeader.startsWith(PREFIX_BEARER)) {
 			String token = authHeader.substring(PREFIX_BEARER.length()).trim();
 			if (!Util.isEmpty(token, true))
 				return token;
 		}
-		// optionally get token from JSON request body
-		if (jsonObject != null) {
-			String token = getTokenFromJsonObject(jsonObject);
-			if (token != null)
-				return token;
-		}
 		return null;
+	}
+
+	private boolean isSsoAlias(HttpServletRequest req) {
+		String path = req.getPathInfo();
+		return "/sso".equals(path) || "/sso/".equals(path);
+	}
+
+	private boolean isUnauthenticatedLegacyMethodAllowed(String method, JsonObject params) {
+		if ("initialize".equals(method)
+				|| "server/discover".equals(method)
+				|| "tools/list".equals(method)
+				|| "resources/list".equals(method)
+				|| method.startsWith("notifications/")) {
+			return true;
+		}
+		if ("tools/call".equals(method) && params != null && params.has("name") && !params.get("name").isJsonNull()) {
+			return "idempiere_auth_create_token".equals(params.get("name").getAsString());
+		}
+		return false;
+	}
+
+	private void sendUnauthorized(HttpServletRequest req, HttpServletResponse resp, String errorCode, String errorDescription) {
+		String origin = McpConfig.resolvePublicOrigin(req);
+		boolean ssoAlias = isSsoAlias(req);
+		String tenant = req.getParameter("tenant");
+		String challenge = OAuthMetadataBuilder.buildWwwAuthenticateHeader(
+				origin, ssoAlias, tenant, errorCode, errorDescription);
+		resp.setHeader("WWW-Authenticate", challenge);
+		JsonObject body = new JsonObject();
+		body.addProperty("error", errorCode != null ? errorCode : "unauthorized");
+		body.addProperty("error_description", errorDescription != null ? errorDescription : "Authentication required");
+		writeJsonResponse(resp, body.toString(), HttpServletResponse.SC_UNAUTHORIZED);
 	}
 
 	private String getTokenFromJsonObject(JsonObject jsonObject) {
@@ -191,9 +222,15 @@ public class McpServlet extends HttpServlet {
 		}
 		
 		buildRestBaseURL(req);
-		setCommonResponseHeader(resp);
 
 		String path = req.getPathInfo();
+		if (OAuthServletHandler.isOAuthPath(path)) {
+			OAuthServletHandler.handleGet(req, resp);
+			return;
+		}
+
+		setCommonResponseHeader(resp);
+
 		// status endpoint
 		if (STATUS_PATH.equals(path)) {
 			doGetStatus(resp);
@@ -222,7 +259,7 @@ public class McpServlet extends HttpServlet {
 		resp.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
 		resp.setHeader("Access-Control-Allow-Origin", corsOrigin);
 		resp.setHeader("Access-Control-Expose-Headers",
-				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Content-Type");
+				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", WWW-Authenticate, Content-Type");
 		// Prevent buffering in proxies/reverse proxies
 		resp.setHeader("X-Accel-Buffering", "no");
 	}
@@ -263,13 +300,38 @@ public class McpServlet extends HttpServlet {
 	
 	@Override
 	protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+		buildRestBaseURL(req);
+
+		String path = req.getPathInfo();
+		if (OAuthServletHandler.isOAuthPath(path)) {
+			OAuthServletHandler.handlePost(req, resp);
+			return;
+		}
+
 		String jsonBody = readBody(req);
 		if (isPrintRequest()) {
 			printRequest(req, jsonBody);
 		}
 		
-		buildRestBaseURL(req);
 		setCommonResponseHeader(resp);
+
+		boolean strictOAuth = McpConfig.isLegacyAuthDisabled() || isSsoAlias(req);
+		String headerToken = extractHeaderToken(req);
+
+		// In strict OAuth mode (/mcp/sso/ or MCP_DISABLE_LEGACY_AUTH=true), require Authorization: Bearer on every request
+		if (strictOAuth && headerToken == null) {
+			sendUnauthorized(req, resp, null, "Authentication required");
+			return;
+		}
+
+		// Validate Authorization: Bearer header if present so expired/revoked tokens trigger OAuth refresh
+		if (headerToken != null) {
+			RestTokenIssuer.BearerStatus status = RestTokenIssuer.validateBearerToken(headerToken);
+			if (status == RestTokenIssuer.BearerStatus.INVALID) {
+				sendUnauthorized(req, resp, "invalid_token", "The access token is invalid or expired");
+				return;
+			}
+		}
 
 		JsonObject jsonObject;
 		try {
@@ -339,8 +401,20 @@ public class McpServlet extends HttpServlet {
 		}
 
 		// Stateless Request Processing
-		String token = extractToken(req, jsonObject);
-		executeRequest(token, jsonObject, resp);
+		String token = headerToken;
+		if (token == null && !strictOAuth) {
+			token = getTokenFromJsonObject(jsonObject);
+		} else if (strictOAuth) {
+			// Strip legacy _authorization_bearer argument if supplied in strict mode
+			getTokenFromJsonObject(jsonObject);
+		}
+
+		if (token == null && !isUnauthenticatedLegacyMethodAllowed(method, params)) {
+			sendUnauthorized(req, resp, null, "Authentication required");
+			return;
+		}
+
+		executeRequest(req, token, headerToken != null, jsonObject, resp);
 	}
 
 	private String readBody(HttpServletRequest req) throws IOException {
@@ -352,23 +426,30 @@ public class McpServlet extends HttpServlet {
 		return sb.toString();
 	}
 
-	private void executeRequest(String token, JsonObject jsonObject, HttpServletResponse resp) {
+	private void executeRequest(HttpServletRequest req, String token, boolean usedHeaderToken,
+			JsonObject jsonObject, HttpServletResponse resp) {
 		if (log.isLoggable(Level.INFO) && jsonObject != null) {
-			log.info("MCP executeRequest - body=" + 
-					(jsonObject.toString().length() > 100 ? jsonObject.toString().substring(0, 100) + "..." : jsonObject.toString()));
+			log.info("MCP executeRequest - method=" + (jsonObject.has("method") ? jsonObject.get("method").getAsString() : "unknown"));
 		}
 		
 		IMcpService service = Service.locator().locate(IMcpService.class).getService();
 		String response = null;
+		boolean propagate401 = usedHeaderToken || McpConfig.isLegacyAuthDisabled() || isSsoAlias(req);
 		try {
 			if (service != null) {
+				McpExecutorUtils.setPropagateUnauthorized(propagate401);
 				try {
 					log.info("MCP calling service.processRequest...");
 					response = service.processRequest(jsonObject, token);
 					log.info("MCP service returned response: " + (response != null ? response.substring(0, Math.min(200, response.length())) + "..." : "null"));
+				} catch (McpExecutorUtils.UnauthorizedApiException e) {
+					sendUnauthorized(req, resp, "invalid_token", "The access token is invalid or expired");
+					return;
 				} catch (Exception e) {
 					log.log(Level.WARNING, "MCP Execution Failed", e);
 					response = createErrorJson(-32603, "Internal Error");
+				} finally {
+					McpExecutorUtils.setPropagateUnauthorized(false);
 				}
 			} else {
 				log.warning("MCP Service not found!");
@@ -437,12 +518,16 @@ public class McpServlet extends HttpServlet {
 	@Override
 	protected void doOptions(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
 		buildRestBaseURL(req);
+		if (OAuthServletHandler.isOAuthPath(req.getPathInfo())) {
+			OAuthServletHandler.handleOptions(req, resp);
+			return;
+		}
 		resp.setHeader("Access-Control-Allow-Origin", corsOrigin);
 		resp.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 		resp.setHeader("Access-Control-Allow-Headers",
 				"Content-Type, Authorization, " + MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", " + X_MCP_HEADER);
 		resp.setHeader("Access-Control-Expose-Headers",
-				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Content-Type");
+				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", WWW-Authenticate, Content-Type");
 		resp.setStatus(HttpServletResponse.SC_OK);
 	}
 
@@ -483,9 +568,13 @@ public class McpServlet extends HttpServlet {
 		if (headerNames != null) {
 			while (headerNames.hasMoreElements()) {
 				String headerName = headerNames.nextElement();
+				boolean sensitive = "authorization".equalsIgnoreCase(headerName)
+						|| "cookie".equalsIgnoreCase(headerName)
+						|| "set-cookie".equalsIgnoreCase(headerName);
 				Enumeration<String> headerValues = req.getHeaders(headerName);
 				while (headerValues.hasMoreElements()) {
-					sb.append("  ").append(headerName).append(": ").append(headerValues.nextElement()).append("\n");
+					String val = headerValues.nextElement();
+					sb.append("  ").append(headerName).append(": ").append(sensitive ? "<redacted>" : val).append("\n");
 				}
 			}
 		}
@@ -494,8 +583,10 @@ public class McpServlet extends HttpServlet {
 		if (parameterMap != null && !parameterMap.isEmpty()) {
 			sb.append("Parameters:\n");
 			for (Map.Entry<String, String[]> entry : parameterMap.entrySet()) {
-				sb.append("  ").append(entry.getKey()).append(": ")
-						.append(String.join(", ", entry.getValue())).append("\n");
+				String key = entry.getKey();
+				boolean sensitive = isSensitiveKey(key);
+				sb.append("  ").append(key).append(": ")
+						.append(sensitive ? "<redacted>" : String.join(", ", entry.getValue())).append("\n");
 			}
 		}
 
@@ -509,6 +600,31 @@ public class McpServlet extends HttpServlet {
 		System.out.println(sb.toString());
 	}
 
+	private static boolean isSensitiveKey(String key) {
+		if (key == null) return false;
+		String lower = key.toLowerCase();
+		return lower.contains("password") || lower.contains("secret") || lower.contains("token")
+				|| lower.contains("authorization") || lower.equals("code") || lower.equals("code_verifier");
+	}
+
+	private static void redactSensitiveFields(JsonElement element) {
+		if (element == null || element.isJsonNull()) return;
+		if (element.isJsonObject()) {
+			JsonObject obj = element.getAsJsonObject();
+			for (String key : obj.keySet()) {
+				if (isSensitiveKey(key)) {
+					obj.addProperty(key, "<redacted>");
+				} else {
+					redactSensitiveFields(obj.get(key));
+				}
+			}
+		} else if (element.isJsonArray()) {
+			for (JsonElement item : element.getAsJsonArray()) {
+				redactSensitiveFields(item);
+			}
+		}
+	}
+
 	private String formatBody(String body) {
 		if (body == null || body.trim().isEmpty()) {
 			return body;
@@ -516,6 +632,7 @@ public class McpServlet extends HttpServlet {
 		try {
 			JsonElement jsonElement = JsonParser.parseString(body);
 			if (jsonElement != null && (jsonElement.isJsonObject() || jsonElement.isJsonArray())) {
+				redactSensitiveFields(jsonElement);
 				return prettyGson.toJson(jsonElement);
 			}
 		} catch (Exception e) {

@@ -3,5 +3,6 @@
 <target name="idempiere-12-core-repository">
 	<locations>
 		<location path="../../idempiere/org.idempiere.p2/target/repository" type="Directory"/>
+		<location path="../../idempiere-rest/com.trekglobal.idempiere.extensions.p2/target/repository" type="Directory"/>
 	</locations>
 </target>

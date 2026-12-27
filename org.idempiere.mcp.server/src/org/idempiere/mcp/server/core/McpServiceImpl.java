@@ -100,6 +100,8 @@ public class McpServiceImpl implements IMcpService {
                                         break;
                         }
                         return normalizeResponseId(response, requestIdElement);
+                } catch (McpExecutorUtils.UnauthorizedApiException e) {
+                        throw e;
                 } catch (Exception e) {
                         log.log(Level.SEVERE, "Error processing MCP request: " + e.getLocalizedMessage(), e);
                         return normalizeResponseId(createError(requestId, -32603, "Internal Error: " + e.getMessage()), requestIdElement);

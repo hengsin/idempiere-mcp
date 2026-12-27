@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<scr:component xmlns:scr="http://www.osgi.org/xmlns/scr/v1.3.0"
+               immediate="true"
+               activate="activate"
+               deactivate="deactivate"
+               name="org.idempiere.mcp.server.oauth.WellKnownRootRegistrar">
+   <implementation class="org.idempiere.mcp.server.oauth.WellKnownRootRegistrar"/>
+   <reference name="Server"
+              interface="org.eclipse.jetty.server.Server"
+              cardinality="0..1"
+              policy="dynamic"
+              bind="bindServer"
+              unbind="unbindServer"/>
+</scr:component>

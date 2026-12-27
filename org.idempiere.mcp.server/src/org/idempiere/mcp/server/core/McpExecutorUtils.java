@@ -61,16 +61,43 @@ public class McpExecutorUtils {
     private static final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     private static final Pattern NONLATIN = Pattern.compile("[^\\w_-]");
     private static final Pattern SEPARATORS = Pattern.compile("[\\s\\p{Punct}&&[^-]&&[^_]]");
+    private static final ThreadLocal<Boolean> PROPAGATE_UNAUTHORIZED = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    /**
+     * Unchecked signal thrown when downstream iDempiere REST returns HTTP 401 for an
+     * OAuth/Bearer-authenticated MCP request so {@code McpServlet} can respond with HTTP 401
+     * and {@code WWW-Authenticate} to trigger client token refresh.
+     */
+    public static final class UnauthorizedApiException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        public UnauthorizedApiException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    public static void setPropagateUnauthorized(boolean propagate) {
+        if (propagate) {
+            PROPAGATE_UNAUTHORIZED.set(Boolean.TRUE);
+        } else {
+            PROPAGATE_UNAUTHORIZED.remove();
+        }
+    }
 
     public static String execute(String id, String opName, Callable<String> action) {
         try {
             return action.call();
         } catch (McpApiException e) {
-        	CLogger.getCLogger(McpExecutorUtils.class).log(Level.SEVERE, e.getMessage(), e);
+            if (e.getStatusCode() == 401 && Boolean.TRUE.equals(PROPAGATE_UNAUTHORIZED.get())) {
+                throw new UnauthorizedApiException(e.getMessage(), e);
+            }
+            CLogger.getCLogger(McpExecutorUtils.class).log(Level.SEVERE, e.getMessage(), e);
             // Use tool error format (isError: true) instead of JSON-RPC error for tool execution failures
             return wrapToolError(id, opName + " API Error: " + e.getMessage());
+        } catch (UnauthorizedApiException e) {
+            throw e;
         } catch (Exception e) {
-        	CLogger.getCLogger(McpExecutorUtils.class).log(Level.SEVERE, e.getMessage(), e);
+            CLogger.getCLogger(McpExecutorUtils.class).log(Level.SEVERE, e.getMessage(), e);
             // Use tool error format (isError: true) instead of JSON-RPC error for tool execution failures
             return wrapToolError(id, opName + " Error: " + e.getMessage());
         }
