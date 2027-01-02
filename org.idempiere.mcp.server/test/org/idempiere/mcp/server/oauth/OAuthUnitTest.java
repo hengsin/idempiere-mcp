@@ -286,6 +286,169 @@ public class OAuthUnitTest {
         assertFalse(OAuthStateStore.allowRequest(bucket, 2, 60));
     }
 
+    @Test
+    void testResolvePublicOriginHardeningAndForwardedProtoList() {
+        // Comma-separated X-Forwarded-Proto picks first scheme
+        assertEquals("https://erp.example.com",
+                McpConfig.resolvePublicOrigin("http", "localhost", 8080, "https, http", "erp.example.com"));
+        // Reject query/fragment/invalid port injection in X-Forwarded-Host
+        assertEquals("http://localhost:8080",
+                McpConfig.resolvePublicOrigin("http", "localhost", 8080, "http", "evil.com?x=1"));
+        assertEquals("http://localhost:8080",
+                McpConfig.resolvePublicOrigin("http", "localhost", 8080, "http", "evil.com#frag"));
+        assertEquals("http://localhost:8080",
+                McpConfig.resolvePublicOrigin("http", "localhost", 8080, "http", "evil.com:99999"));
+    }
+
+    @Test
+    void testRedirectUriPortAndClientIdLengthHardening() {
+        assertFalse(OAuthClientRegistry.isValidRedirectUri("https://example.com:99999/cb"));
+        assertFalse(OAuthClientRegistry.isValidRedirectUri("http://127.0.0.1:70000/cb"));
+        assertFalse(OAuthClientRegistry.isValidRedirectUri("view-source:https://example.com"));
+        assertFalse(OAuthClientRegistry.isValidRedirectUri("ldap://example.com/cb"));
+        // Oversized client_id rejected before decoding
+        assertNull(OAuthClientRegistry.resolveClient("mcp1." + "a".repeat(9000) + ".sig", TEST_SECRET));
+    }
+
+    @Test
+    void testBearerTokenValidationRejectsSymmetricConfusionAndExpiredExternalOidc() {
+        // HS256 must NOT be accepted as EXTERNAL_OIDC
+        String hs256 = B64.encodeToString("{\"alg\":\"HS256\"}".getBytes(StandardCharsets.UTF_8))
+                + "." + B64.encodeToString("{\"sub\":\"u\"}".getBytes(StandardCharsets.UTF_8))
+                + "." + B64.encodeToString("sig".getBytes(StandardCharsets.UTF_8));
+        assertEquals(RestTokenIssuer.BearerStatus.INVALID, RestTokenIssuer.validateBearerToken(hs256));
+
+        // Trailing dot malformed token rejected
+        String validRs256Header = B64.encodeToString("{\"alg\":\"RS256\"}".getBytes(StandardCharsets.UTF_8));
+        String futurePayload = B64.encodeToString(("{\"sub\":\"u\",\"exp\":" + (Instant.now().getEpochSecond() + 300) + "}").getBytes(StandardCharsets.UTF_8));
+        String pastPayload = B64.encodeToString(("{\"sub\":\"u\",\"exp\":" + (Instant.now().getEpochSecond() - 30) + "}").getBytes(StandardCharsets.UTF_8));
+        String sig = B64.encodeToString("signaturebytes".getBytes(StandardCharsets.UTF_8));
+
+        assertEquals(RestTokenIssuer.BearerStatus.EXTERNAL_OIDC,
+                RestTokenIssuer.validateBearerToken(validRs256Header + "." + futurePayload + "." + sig));
+        assertEquals(RestTokenIssuer.BearerStatus.INVALID,
+                RestTokenIssuer.validateBearerToken(validRs256Header + "." + pastPayload + "." + sig));
+        assertEquals(RestTokenIssuer.BearerStatus.INVALID,
+                RestTokenIssuer.validateBearerToken(validRs256Header + "." + futurePayload + "." + sig + "."));
+        assertEquals(RestTokenIssuer.BearerStatus.INVALID,
+                RestTokenIssuer.validateBearerToken(validRs256Header + ".bm90LWpzb24." + sig));
+    }
+
+    @Test
+    void testOidcNbfAzpJwksUseAndEndpointValidation() throws Exception {
+        KeyPairGenerator rsaGen = KeyPairGenerator.getInstance("RSA");
+        rsaGen.initialize(2048);
+        KeyPair rsaKp = rsaGen.generateKeyPair();
+        RSAPublicKey rsaPub = (RSAPublicKey) rsaKp.getPublic();
+
+        JsonObject sigJwk = new JsonObject();
+        sigJwk.addProperty("kty", "RSA");
+        sigJwk.addProperty("kid", "sig-1");
+        sigJwk.addProperty("use", "sig");
+        sigJwk.addProperty("n", unsignedBase64Url(rsaPub.getModulus()));
+        sigJwk.addProperty("e", unsignedBase64Url(rsaPub.getPublicExponent()));
+
+        JsonObject encJwk = sigJwk.deepCopy();
+        encJwk.addProperty("kid", "enc-1");
+        encJwk.addProperty("use", "enc");
+
+        JsonObject jwksDoc = new JsonObject();
+        JsonArray keys = new JsonArray();
+        keys.add(sigJwk);
+        keys.add(encJwk);
+        jwksDoc.add("keys", keys);
+        Map<String, JsonObject> parsed = OidcClientService.parseJwks(jwksDoc);
+        assertTrue(parsed.containsKey("sig-1"));
+        assertFalse(parsed.containsKey("enc-1"));
+
+        // Reject encryption JWK even if passed directly
+        String encJwt = signAsymmetricJwt("RS256", "enc-1", "https://idp.example.com", "mcp-client", "n1",
+                Instant.now().plusSeconds(300).getEpochSecond(), rsaKp.getPrivate(), "SHA256withRSA");
+        assertThrows(SecurityException.class, () -> OidcClientService.verifyIdTokenWithJwks(
+                encJwt, Map.of("enc-1", encJwk), "https://idp.example.com", "mcp-client", "n1"));
+
+        // Reject future nbf
+        JsonObject header = new JsonObject();
+        header.addProperty("alg", "RS256");
+        header.addProperty("kid", "sig-1");
+        JsonObject nbfPayload = new JsonObject();
+        nbfPayload.addProperty("iss", "https://idp.example.com");
+        nbfPayload.addProperty("aud", "mcp-client");
+        nbfPayload.addProperty("sub", "u1");
+        nbfPayload.addProperty("nonce", "n1");
+        nbfPayload.addProperty("nbf", Instant.now().plusSeconds(600).getEpochSecond());
+        nbfPayload.addProperty("exp", Instant.now().plusSeconds(900).getEpochSecond());
+        String futureNbfJwt = signRawJwt(header, nbfPayload, rsaKp.getPrivate(), "SHA256withRSA");
+        assertThrows(SecurityException.class, () -> OidcClientService.verifyIdTokenWithJwks(
+                futureNbfJwt, Map.of("sig-1", sigJwk), "https://idp.example.com", "mcp-client", "n1"));
+
+        // Multi-audience requires matching azp
+        JsonObject multiAudPayload = new JsonObject();
+        multiAudPayload.addProperty("iss", "https://idp.example.com");
+        JsonArray audArr = new JsonArray();
+        audArr.add("mcp-client");
+        audArr.add("other-service");
+        multiAudPayload.add("aud", audArr);
+        multiAudPayload.addProperty("sub", "u1");
+        multiAudPayload.addProperty("nonce", "n1");
+        multiAudPayload.addProperty("exp", Instant.now().plusSeconds(300).getEpochSecond());
+        String missingAzpJwt = signRawJwt(header, multiAudPayload, rsaKp.getPrivate(), "SHA256withRSA");
+        assertThrows(SecurityException.class, () -> OidcClientService.verifyIdTokenWithJwks(
+                missingAzpJwt, Map.of("sig-1", sigJwk), "https://idp.example.com", "mcp-client", "n1"));
+
+        multiAudPayload.addProperty("azp", "mcp-client");
+        String withAzpJwt = signRawJwt(header, multiAudPayload, rsaKp.getPrivate(), "SHA256withRSA");
+        assertNotNull(OidcClientService.verifyIdTokenWithJwks(
+                withAzpJwt, Map.of("sig-1", sigJwk), "https://idp.example.com", "mcp-client", "n1"));
+
+        // Endpoint URL validation and icon sanitization
+        assertDoesNotThrow(() -> OidcClientService.validateOidcEndpointUrl("https://idp.example.com/auth", "authorization_endpoint"));
+        assertDoesNotThrow(() -> OidcClientService.validateOidcEndpointUrl("http://localhost:8180/auth", "authorization_endpoint"));
+        assertThrows(Exception.class, () -> OidcClientService.validateOidcEndpointUrl("http://idp.example.com/auth", "authorization_endpoint"));
+        assertThrows(Exception.class, () -> OidcClientService.validateOidcEndpointUrl("javascript:alert(1)", "authorization_endpoint"));
+        assertNull(OidcClientService.sanitizeIconSrc("//evil.com/icon.png"));
+        assertNull(OidcClientService.sanitizeIconSrc("https://evil.com/a\nb.png"));
+        assertEquals("data:image/png;base64,AAAA", OidcClientService.sanitizeIconSrc("data:image/png;base64,AAAA"));
+    }
+
+    @Test
+    void testOidcStatePeekConsumeDoesNotReinsertAndLoginHtmlHasNoInlineStyle() {
+        PendingAuthFlow flow = new PendingAuthFlow();
+        flow.flowId = "flow-oidc-" + System.nanoTime();
+        flow.clientName = "Test Client";
+        flow.redirectUri = "http://127.0.0.1:8080/cb";
+        flow.csrfToken = "csrf-1";
+        flow.oidcState = "state-" + System.nanoTime();
+        OAuthStateStore.saveFlow(flow);
+
+        // Peek leaves state intact; consume removes it and clears flow.oidcState
+        assertNotNull(OAuthStateStore.peekOidcState(flow.oidcState));
+        String origState = flow.oidcState;
+        PendingAuthFlow consumed = OAuthStateStore.consumeOidcState(origState);
+        assertNotNull(consumed);
+        assertNull(consumed.oidcState);
+        assertNull(OAuthStateStore.peekOidcState(origState));
+
+        // Saving consumed flow must NOT re-insert consumed oidcState
+        OAuthStateStore.saveFlow(consumed);
+        assertNull(OAuthStateStore.peekOidcState(origState));
+        OAuthStateStore.removeFlow(consumed);
+
+        // Login HTML must not contain inline style="" attribute (violates style-src nonce CSP)
+        String loginHtml = OAuthHtmlRenderer.renderLoginPage(flow, List.of(), null, "nonce123");
+        assertFalse(loginHtml.contains("style=\""));
+    }
+
+    private static String signRawJwt(JsonObject header, JsonObject payload, java.security.PrivateKey key, String jcaAlg)
+            throws Exception {
+        String signingInput = B64.encodeToString(header.toString().getBytes(StandardCharsets.UTF_8))
+                + "." + B64.encodeToString(payload.toString().getBytes(StandardCharsets.UTF_8));
+        Signature sig = Signature.getInstance(jcaAlg);
+        sig.initSign(key);
+        sig.update(signingInput.getBytes(StandardCharsets.UTF_8));
+        return signingInput + "." + B64.encodeToString(sig.sign());
+    }
+
     private static String signAsymmetricJwt(String alg, String kid, String iss, String aud, String nonce,
             long exp, java.security.PrivateKey key, String jcaAlg) throws Exception {
         JsonObject header = new JsonObject();

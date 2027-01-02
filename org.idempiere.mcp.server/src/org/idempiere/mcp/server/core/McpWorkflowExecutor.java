@@ -25,9 +25,6 @@
 **********************************************************************/
 package org.idempiere.mcp.server.core;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-
 import org.idempiere.mcp.server.client.RestApiClient;
 
 import com.google.gson.JsonElement;
@@ -36,90 +33,81 @@ import com.google.gson.JsonObject;
 public class McpWorkflowExecutor {
 
     public static String list_workflow_activities(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String userId = args.has("userId") ? args.get("userId").getAsString() : "";
+        return McpExecutorUtils.execute(id, "List Workflow Activities", () -> {
+            String userId = McpExecutorUtils.getOptionalString(args, "userId");
             String path = "/workflow"
-                    + (!userId.isEmpty() ? "/" + URLEncoder.encode(userId, StandardCharsets.UTF_8) : "");
+                    + (!userId.isEmpty() ? "/" + McpExecutorUtils.encodePathSegment(userId, "userId") : "");
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpServiceImpl.createError(id, -32000, "List Workflow Activities Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String approve_workflow_activity(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String activityId = args.get("id").getAsString();
-            String path = "/workflow/approve/" + URLEncoder.encode(activityId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Approve Workflow Activity", () -> {
+            String activityId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/workflow/approve/" + activityId;
             JsonObject data = new JsonObject();
-            if (args.has("message")) {
-                data.addProperty("message", args.get("message").getAsString());
+            String message = McpExecutorUtils.getOptionalString(args, "message");
+            if (!message.isEmpty()) {
+                data.addProperty("message", message);
             }
             JsonElement response = client.put(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpServiceImpl.createError(id, -32000, "Approve Workflow Activity Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String reject_workflow_activity(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String activityId = args.get("id").getAsString();
-            String path = "/workflow/reject/" + URLEncoder.encode(activityId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Reject Workflow Activity", () -> {
+            String activityId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/workflow/reject/" + activityId;
             JsonObject data = new JsonObject();
-            if (args.has("message")) {
-                data.addProperty("message", args.get("message").getAsString());
+            String message = McpExecutorUtils.getOptionalString(args, "message");
+            if (!message.isEmpty()) {
+                data.addProperty("message", message);
             }
             JsonElement response = client.put(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpServiceImpl.createError(id, -32000, "Reject Workflow Activity Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String forward_workflow_activity(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String activityId = args.get("id").getAsString();
-            String path = "/workflow/forward/" + URLEncoder.encode(activityId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Forward Workflow Activity", () -> {
+            String activityId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/workflow/forward/" + activityId;
             JsonObject data = new JsonObject();
-            data.addProperty("userTo", args.get("userTo").getAsString());
-            if (args.has("message")) {
-                data.addProperty("message", args.get("message").getAsString());
+            data.addProperty("userTo", McpExecutorUtils.getRequiredString(args, "userTo"));
+            String message = McpExecutorUtils.getOptionalString(args, "message");
+            if (!message.isEmpty()) {
+                data.addProperty("message", message);
             }
             JsonElement response = client.put(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpServiceImpl.createError(id, -32000, "Forward Workflow Activity Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String acknowledge_workflow_activity(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String activityId = args.get("id").getAsString();
-            String path = "/workflow/acknowledge/" + URLEncoder.encode(activityId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Acknowledge Workflow Activity", () -> {
+            String activityId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/workflow/acknowledge/" + activityId;
             JsonObject data = new JsonObject();
-            if (args.has("message")) {
-                data.addProperty("message", args.get("message").getAsString());
+            String message = McpExecutorUtils.getOptionalString(args, "message");
+            if (!message.isEmpty()) {
+                data.addProperty("message", message);
             }
             JsonElement response = client.put(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpServiceImpl.createError(id, -32000, "Acknowledge Workflow Activity Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String set_workflow_activity_user_choice(String id, JsonObject args, String token,
             RestApiClient client) {
-        try {
-            String activityId = args.get("id").getAsString();
-            String path = "/workflow/setuserchoice/" + URLEncoder.encode(activityId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Set Workflow Activity User Choice", () -> {
+            String activityId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/workflow/setuserchoice/" + activityId;
             JsonObject data = new JsonObject();
-            data.addProperty("value", args.get("value").getAsString());
+            data.addProperty("value", McpExecutorUtils.getRequiredString(args, "value"));
             JsonElement response = client.put(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpServiceImpl.createError(id, -32000,
-                    "Set Workflow Activity User Choice Error: " + e.getMessage());
-        }
+        });
     }
 }

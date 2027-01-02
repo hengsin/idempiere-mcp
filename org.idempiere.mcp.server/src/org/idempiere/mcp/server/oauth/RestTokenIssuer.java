@@ -33,6 +33,7 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Properties;
+import java.util.Set;
 import java.util.logging.Level;
 
 import javax.crypto.Mac;
@@ -69,6 +70,11 @@ public class RestTokenIssuer {
 
     private static final CLogger log = CLogger.getCLogger(RestTokenIssuer.class);
     private static final String HMAC_SHA512 = "HmacSHA512";
+    private static final Set<String> ALLOWED_EXTERNAL_OIDC_ALGS = Set.of(
+            "RS256", "RS384", "RS512",
+            "ES256", "ES384", "ES512",
+            "PS256", "PS384", "PS512",
+            "EdDSA");
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final Base64.Encoder BASE64_URL_ENC = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder BASE64_URL_DEC = Base64.getUrlDecoder();
@@ -142,6 +148,7 @@ public class RestTokenIssuer {
 
             if (MRefreshToken.isParent(refreshToken)) {
                 MRefreshToken.breachDetected(refreshToken);
+                CacheMgt.get().reset(MRefreshToken.Table_Name);
                 throw new SecurityException("Refresh token reuse detected");
             }
 
@@ -168,18 +175,18 @@ public class RestTokenIssuer {
             String language = getStringClaim(claims, LoginClaims.AD_Language.name());
             int sessionId = getIntClaim(claims, LoginClaims.AD_Session_ID.name(), -1);
 
-            if (clientId < 0 || userId < 0 || roleId < 0 || orgId < 0) {
+            if (Util.isEmpty(userName, true) || clientId < 0 || userId < 0 || roleId < 0 || orgId < 0) {
                 throw new SecurityException("Incomplete claims in token");
             }
 
-            // Re-validate active tenant, user, role, session before issuing fresh token
+            // Re-validate active tenant, user, role assignment, session before issuing fresh token
             MClient client = MClient.get(clientId);
             if (client == null || !client.isActive()) {
                 throw new SecurityException("Client is inactive");
             }
             MUser user = MUser.get(userId);
-            if (user == null || !user.isActive()) {
-                throw new SecurityException("User is inactive");
+            if (user == null || !user.isActive() || user.isLocked()) {
+                throw new SecurityException("User is inactive or locked");
             }
             Env.setContext(ctx, Env.AD_CLIENT_ID, clientId);
             Env.setContext(ctx, Env.AD_USER_ID, userId);
@@ -194,6 +201,9 @@ public class RestTokenIssuer {
             MRole role = MRole.get(ctx, roleId);
             if (role == null || !role.isActive()) {
                 throw new SecurityException("Role is inactive");
+            }
+            if (!IdempiereContextResolver.isRoleAllowed(ctx, userName, clientId, roleId)) {
+                throw new SecurityException("Role is no longer authorized for user");
             }
             if (sessionId > 0) {
                 Env.setContext(ctx, Env.AD_SESSION_ID, sessionId);
@@ -291,22 +301,27 @@ public class RestTokenIssuer {
 
     /**
      * Validate a Bearer token presented to {@code McpServlet}.
-     * External OIDC JWTs (asymmetric algorithms such as RS256/ES256) are passed through
-     * for {@code idempiere-rest}'s {@code MOIDCService} to validate.
+     * External OIDC JWTs (asymmetric algorithms such as RS256/ES256) are structurally
+     * and expiration-checked here and passed through for {@code idempiere-rest}'s {@code MOIDCService}
+     * to cryptographically verify.
      */
     public static BearerStatus validateBearerToken(String token) {
         if (Util.isEmpty(token, true)) {
             return BearerStatus.INVALID;
         }
-        String[] parts = token.split("\\.");
-        if (parts.length != 3) {
+        String[] parts = token.split("\\.", -1);
+        if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
             return BearerStatus.INVALID;
         }
 
         JsonObject header;
         try {
             String headerJson = new String(BASE64_URL_DEC.decode(parts[0]), StandardCharsets.UTF_8);
-            header = JsonParser.parseString(headerJson).getAsJsonObject();
+            JsonElement headerEl = JsonParser.parseString(headerJson);
+            if (headerEl == null || !headerEl.isJsonObject()) {
+                return BearerStatus.INVALID;
+            }
+            header = headerEl.getAsJsonObject();
         } catch (Exception e) {
             return BearerStatus.INVALID;
         }
@@ -316,10 +331,33 @@ public class RestTokenIssuer {
             return BearerStatus.INVALID;
         }
 
-        // External OIDC tokens use asymmetric algorithms (RS256/RS384/RS512/ES256/etc.);
-        // let idempiere-rest validate them via MOIDCService.
+        // External OIDC tokens use asymmetric algorithms (RS256/ES256/etc.);
+        // reject non-HS512 symmetric algorithms (HS256/HS384) and malformed/expired payloads early.
         if (!"HS512".equals(alg)) {
-            return BearerStatus.EXTERNAL_OIDC;
+            if (!ALLOWED_EXTERNAL_OIDC_ALGS.contains(alg)) {
+                return BearerStatus.INVALID;
+            }
+            try {
+                byte[] sig = BASE64_URL_DEC.decode(parts[2]);
+                if (sig.length == 0) {
+                    return BearerStatus.INVALID;
+                }
+                String payloadJson = new String(BASE64_URL_DEC.decode(parts[1]), StandardCharsets.UTF_8);
+                JsonElement payloadEl = JsonParser.parseString(payloadJson);
+                if (payloadEl == null || !payloadEl.isJsonObject()) {
+                    return BearerStatus.INVALID;
+                }
+                JsonObject payload = payloadEl.getAsJsonObject();
+                if (payload.has("exp") && !payload.get("exp").isJsonNull()) {
+                    long exp = payload.get("exp").getAsLong();
+                    if (Instant.now().getEpochSecond() >= exp) {
+                        return BearerStatus.INVALID;
+                    }
+                }
+                return BearerStatus.EXTERNAL_OIDC;
+            } catch (Exception e) {
+                return BearerStatus.INVALID;
+            }
         }
 
         Properties previousCtx = ServerContext.getCurrentInstance();
@@ -332,7 +370,13 @@ public class RestTokenIssuer {
             }
             String secret = TokenUtils.getTokenSecret();
             String issuer = TokenUtils.getTokenIssuer();
-            verifyHs512Jwt(token, secret, issuer, true);
+            JsonObject claims = verifyHs512Jwt(token, secret, issuer, true);
+            // Reject refresh tokens (which only carry jti/iss and no sub/AD_Client_ID) used as Bearer access tokens
+            if (Util.isEmpty(getStringClaim(claims, "sub"), true)
+                    || !claims.has(LoginClaims.AD_Client_ID.name())
+                    || claims.get(LoginClaims.AD_Client_ID.name()).isJsonNull()) {
+                return BearerStatus.INVALID;
+            }
             return BearerStatus.VALID;
         } catch (Exception e) {
             if (log.isLoggable(Level.FINE)) {
@@ -393,13 +437,27 @@ public class RestTokenIssuer {
         if (Util.isEmpty(token, true) || Util.isEmpty(secret, true)) {
             throw new SecurityException("Missing token or secret");
         }
-        String[] parts = token.split("\\.");
-        if (parts.length != 3) {
+        String[] parts = token.split("\\.", -1);
+        if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
             throw new SecurityException("Malformed JWT");
         }
 
-        JsonObject header = JsonParser.parseString(
-                new String(BASE64_URL_DEC.decode(parts[0]), StandardCharsets.UTF_8)).getAsJsonObject();
+        JsonObject header;
+        byte[] providedSig;
+        try {
+            JsonElement headerEl = JsonParser.parseString(
+                    new String(BASE64_URL_DEC.decode(parts[0]), StandardCharsets.UTF_8));
+            if (headerEl == null || !headerEl.isJsonObject()) {
+                throw new SecurityException("Malformed JWT header");
+            }
+            header = headerEl.getAsJsonObject();
+            providedSig = BASE64_URL_DEC.decode(parts[2]);
+        } catch (SecurityException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new SecurityException("Malformed JWT encoding", e);
+        }
+
         String alg = getStringClaim(header, "alg");
         if (!"HS512".equals(alg)) {
             throw new SecurityException("Unsupported JWT algorithm: " + alg);
@@ -407,13 +465,23 @@ public class RestTokenIssuer {
 
         String signingInput = parts[0] + "." + parts[1];
         byte[] expectedSig = hmacSha512(signingInput, secret);
-        byte[] providedSig = BASE64_URL_DEC.decode(parts[2]);
         if (!MessageDigest.isEqual(expectedSig, providedSig)) {
             throw new SecurityException("Invalid JWT signature");
         }
 
-        JsonObject payload = JsonParser.parseString(
-                new String(BASE64_URL_DEC.decode(parts[1]), StandardCharsets.UTF_8)).getAsJsonObject();
+        JsonObject payload;
+        try {
+            JsonElement payloadEl = JsonParser.parseString(
+                    new String(BASE64_URL_DEC.decode(parts[1]), StandardCharsets.UTF_8));
+            if (payloadEl == null || !payloadEl.isJsonObject()) {
+                throw new SecurityException("Malformed JWT payload");
+            }
+            payload = payloadEl.getAsJsonObject();
+        } catch (SecurityException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new SecurityException("Malformed JWT payload", e);
+        }
 
         if (!Util.isEmpty(expectedIssuer, true)) {
             String iss = getStringClaim(payload, "iss");
@@ -423,7 +491,12 @@ public class RestTokenIssuer {
         }
 
         if (validateExp && payload.has("exp") && !payload.get("exp").isJsonNull()) {
-            long exp = payload.get("exp").getAsLong();
+            long exp;
+            try {
+                exp = payload.get("exp").getAsLong();
+            } catch (Exception e) {
+                throw new SecurityException("Invalid JWT exp claim", e);
+            }
             if (Instant.now().getEpochSecond() >= exp) {
                 throw new SecurityException("JWT has expired");
             }

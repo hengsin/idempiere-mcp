@@ -33,8 +33,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.logging.Level;
+import java.util.regex.Pattern;
 
 import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServletRequest;
@@ -65,6 +67,8 @@ public class OAuthServletHandler {
 
     private static final CLogger log = CLogger.getCLogger(OAuthServletHandler.class);
     private static final LogAuthFailure LOG_AUTH_FAILURE = new LogAuthFailure();
+    private static final int MAX_OAUTH_BODY_BYTES = 65536;
+    private static final Pattern PKCE_S256_CHALLENGE_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{43}$");
 
     private static final String FLOW_COOKIE_NAME = "MCP_OAUTH_FLOW";
     private static final String SECURE_FLOW_COOKIE_NAME = "__Host-MCP_OAUTH_FLOW";
@@ -80,6 +84,14 @@ public class OAuthServletHandler {
     private static final String PATH_OAUTH_CONSENT = "/oauth/consent";
     private static final String PATH_OAUTH_TOKEN = "/oauth/token";
     private static final String PATH_OAUTH_REVOKE = "/oauth/revoke";
+
+    private static final class PayloadTooLargeException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        PayloadTooLargeException(String message) {
+            super(message);
+        }
+    }
 
     public static boolean isOAuthPath(String pathInfo) {
         if (pathInfo == null) {
@@ -193,7 +205,11 @@ public class OAuthServletHandler {
             int start = idx + marker.length();
             int end = path.indexOf('/', start);
             if (end > start) {
-                return URLDecoder.decode(path.substring(start, end), StandardCharsets.UTF_8);
+                try {
+                    return URLDecoder.decode(path.substring(start, end), StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException e) {
+                    return null;
+                }
             }
         }
         return null;
@@ -208,7 +224,13 @@ public class OAuthServletHandler {
             return;
         }
 
-        String body = readBody(req);
+        String body;
+        try {
+            body = readBody(req, MAX_OAUTH_BODY_BYTES);
+        } catch (PayloadTooLargeException e) {
+            writeOAuthError(resp, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "invalid_client_metadata", e.getMessage());
+            return;
+        }
         JsonObject json;
         try {
             JsonElement el = JsonParser.parseString(body);
@@ -253,6 +275,12 @@ public class OAuthServletHandler {
     // --- Authorization Endpoint (GET /mcp/oauth/authorize) ---
 
     private static void handleAuthorizeGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        String ip = getClientIp(req);
+        if (!OAuthStateStore.allowRequest("authz:" + ip, 60, 60)) {
+            renderError(resp, 429, "Too Many Requests", "Too many authorization requests. Please wait a minute and try again.");
+            return;
+        }
+
         String clientId = trimToNull(req.getParameter("client_id"));
         String redirectUri = trimToNull(req.getParameter("redirect_uri"));
         String responseType = trimToNull(req.getParameter("response_type"));
@@ -280,8 +308,9 @@ public class OAuthServletHandler {
             redirectWithError(resp, redirectUri, "unsupported_response_type", "Only response_type=code is supported", state);
             return;
         }
-        if (codeChallenge == null || !"S256".equals(codeChallengeMethod)) {
-            redirectWithError(resp, redirectUri, "invalid_request", "PKCE with code_challenge_method=S256 is required", state);
+        if (codeChallenge == null || !"S256".equals(codeChallengeMethod)
+                || !PKCE_S256_CHALLENGE_PATTERN.matcher(codeChallenge).matches()) {
+            redirectWithError(resp, redirectUri, "invalid_request", "Valid PKCE S256 code_challenge is required", state);
             return;
         }
 
@@ -337,6 +366,10 @@ public class OAuthServletHandler {
             String origin = McpConfig.resolvePublicOrigin(req);
             String callbackUri = origin + "/mcp" + PATH_OAUTH_CALLBACK;
 
+            // Remove any prior unconsumed OIDC state to avoid orphaned entries
+            if (flow.oidcState != null) {
+                OAuthStateStore.removeOidcState(flow.oidcState);
+            }
             flow.oidcState = OAuthStateStore.generateRandomToken(24);
             flow.oidcNonce = OAuthStateStore.generateRandomToken(24);
             flow.oidcCodeVerifier = OAuthStateStore.generateRandomToken(32);
@@ -360,12 +393,28 @@ public class OAuthServletHandler {
         String oidcState = trimToNull(req.getParameter("state"));
         String code = trimToNull(req.getParameter("code"));
 
-        PendingAuthFlow flow = OAuthStateStore.consumeOidcState(oidcState);
-        if (flow == null || !verifyFlowCookie(req, flow)) {
+        // Verify browser flow cookie before consuming oidcState so unauthenticated third parties cannot DoS the flow
+        PendingAuthFlow peeked = OAuthStateStore.peekOidcState(oidcState);
+        if (peeked == null || !verifyFlowCookie(req, peeked)) {
             renderError(resp, HttpServletResponse.SC_BAD_REQUEST, "Authentication Failed",
                     "Invalid or expired SSO login session. Please retry from your MCP client.");
             return;
         }
+
+        PendingAuthFlow flow = OAuthStateStore.consumeOidcState(oidcState);
+        if (flow == null) {
+            renderError(resp, HttpServletResponse.SC_BAD_REQUEST, "Authentication Failed",
+                    "Invalid or expired SSO login session. Please retry from your MCP client.");
+            return;
+        }
+
+        String expectedNonce = flow.oidcNonce;
+        String codeVerifier = flow.oidcCodeVerifier;
+        // Clear one-time OIDC leg secrets immediately so subsequent saveFlow() never re-inserts consumed oidcState
+        flow.oidcState = null;
+        flow.oidcNonce = null;
+        flow.oidcCodeVerifier = null;
+        OAuthStateStore.saveFlow(flow);
 
         if (idpError != null) {
             renderLoginPage(resp, flow, "Identity provider authentication was cancelled or failed.");
@@ -386,7 +435,7 @@ public class OAuthServletHandler {
             String origin = McpConfig.resolvePublicOrigin(req);
             String callbackUri = origin + "/mcp" + PATH_OAUTH_CALLBACK;
             OidcClientService.OidcUserIdentity identity = OidcClientService.exchangeCodeAndVerify(
-                    config, callbackUri, code, flow.oidcCodeVerifier, flow.oidcNonce);
+                    config, callbackUri, code, codeVerifier, expectedNonce);
 
             List<Option> clients = IdempiereContextResolver.getClientsForUser(identity.userName(), flow.scopedClientId);
             if (clients.isEmpty()) {
@@ -433,6 +482,12 @@ public class OAuthServletHandler {
             return;
         }
 
+        // Per-account rate limit defends against distributed brute-force attacks across IPs
+        if (!OAuthStateStore.allowRequest("login-user:" + userName.toLowerCase(Locale.ROOT), 20, 60)) {
+            renderError(resp, 429, "Too Many Attempts", "Too many login attempts for this account. Please wait a minute and try again.");
+            return;
+        }
+
         List<Option> clients = IdempiereContextResolver.authenticatePassword(userName, password, flow.scopedClientId);
         if (clients.isEmpty()) {
             LOG_AUTH_FAILURE.log(ip, "/mcp/oauth", userName, "Invalid credentials or no Web Service role access");
@@ -463,20 +518,24 @@ public class OAuthServletHandler {
         int requestedRoleId = parseInt(req.getParameter("ad_role_id"), -1);
         int requestedOrgId = parseInt(req.getParameter("ad_org_id"), -1);
 
-        List<Option> roles = IdempiereContextResolver.getRoles(flow.authenticatedUserName, clientId, flow.scopedClientId);
+        List<Option> roles = clientId >= 0
+                ? IdempiereContextResolver.getRoles(flow.authenticatedUserName, clientId, flow.scopedClientId)
+                : List.of();
         int selectedRoleId = pickOptionId(roles, requestedRoleId);
 
-        List<Option> orgs = selectedRoleId >= 0
+        List<Option> orgs = (clientId >= 0 && selectedRoleId >= 0)
                 ? IdempiereContextResolver.getOrganizations(flow.authenticatedUserName, clientId, selectedRoleId, flow.scopedClientId)
                 : List.of();
         int selectedOrgId = pickOptionId(orgs, requestedOrgId);
 
-        List<Option> warehouses = (selectedRoleId >= 0 && selectedOrgId > 0)
+        List<Option> warehouses = (clientId >= 0 && selectedRoleId >= 0 && selectedOrgId > 0)
                 ? IdempiereContextResolver.getWarehouses(flow.authenticatedUserName, clientId, selectedRoleId, selectedOrgId, flow.scopedClientId)
                 : List.of();
         int defaultWh = IdempiereContextResolver.getDefaultWarehouseId(selectedOrgId);
         int selectedWhId = pickWarehouseId(warehouses, defaultWh);
-        String selectedLang = IdempiereContextResolver.resolveDefaultLanguage(flow.authenticatedUserName, clientId, flow.oidcLocale);
+        String selectedLang = clientId >= 0
+                ? IdempiereContextResolver.resolveDefaultLanguage(flow.authenticatedUserName, clientId, flow.oidcLocale)
+                : "";
 
         JsonObject json = new JsonObject();
         json.add("roles", toJsonArray(roles));
@@ -488,7 +547,9 @@ public class OAuthServletHandler {
         json.addProperty("selectedLanguage", selectedLang);
 
         resp.setHeader("Cache-Control", "no-store");
-        writeJson(resp, HttpServletResponse.SC_OK, json);
+        resp.setHeader("X-Content-Type-Options", "nosniff");
+        // Strictly same-origin cookie-authenticated endpoint: omit CORS Access-Control-Allow-Origin
+        writeJson(resp, HttpServletResponse.SC_OK, json, false);
     }
 
     // --- Consent Submission (POST /mcp/oauth/consent) ---
@@ -564,7 +625,16 @@ public class OAuthServletHandler {
             return;
         }
 
-        Map<String, String> params = parseFormParams(req);
+        Map<String, String> params;
+        try {
+            params = parseFormParams(req);
+        } catch (PayloadTooLargeException e) {
+            writeOAuthError(resp, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "invalid_request", e.getMessage());
+            return;
+        } catch (IllegalArgumentException e) {
+            writeOAuthError(resp, HttpServletResponse.SC_BAD_REQUEST, "invalid_request", e.getMessage());
+            return;
+        }
         String grantType = trimToNull(params.get("grant_type"));
         if ("authorization_code".equals(grantType)) {
             handleAuthorizationCodeGrant(req, resp, params);
@@ -636,7 +706,21 @@ public class OAuthServletHandler {
     // --- Revocation Endpoint (POST /mcp/oauth/revoke, RFC 7009) ---
 
     private static void handleRevoke(HttpServletRequest req, HttpServletResponse resp) throws IOException {
-        Map<String, String> params = parseFormParams(req);
+        String ip = getClientIp(req);
+        if (!OAuthStateStore.allowRequest("revoke:" + ip, 60, 60)) {
+            writeOAuthError(resp, 429, "too_many_requests", "Rate limit exceeded");
+            return;
+        }
+        Map<String, String> params;
+        try {
+            params = parseFormParams(req);
+        } catch (PayloadTooLargeException e) {
+            writeOAuthError(resp, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "invalid_request", e.getMessage());
+            return;
+        } catch (IllegalArgumentException e) {
+            writeOAuthError(resp, HttpServletResponse.SC_BAD_REQUEST, "invalid_request", e.getMessage());
+            return;
+        }
         String token = trimToNull(params.get("token"));
         if (token != null) {
             RestTokenIssuer.revokeToken(token);
@@ -778,7 +862,7 @@ public class OAuthServletHandler {
             return true;
         }
         String proto = req.getHeader("X-Forwarded-Proto");
-        if ("https".equalsIgnoreCase(proto)) {
+        if (proto != null && "https".equalsIgnoreCase(proto.split(",")[0].trim())) {
             return true;
         }
         String pub = McpConfig.getPublicUrl();
@@ -827,7 +911,15 @@ public class OAuthServletHandler {
     }
 
     private static void writeJson(HttpServletResponse resp, int status, JsonObject json) throws IOException {
-        setCorsHeaders(resp);
+        writeJson(resp, status, json, true);
+    }
+
+    private static void writeJson(HttpServletResponse resp, int status, JsonObject json, boolean includeCors)
+            throws IOException {
+        if (includeCors) {
+            setCorsHeaders(resp);
+        }
+        resp.setHeader("X-Content-Type-Options", "nosniff");
         resp.setCharacterEncoding("UTF-8");
         resp.setContentType("application/json; charset=UTF-8");
         byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
@@ -847,7 +939,7 @@ public class OAuthServletHandler {
             return fromForm;
         }
         String auth = req.getHeader("Authorization");
-        if (auth != null && auth.startsWith("Basic ")) {
+        if (auth != null && auth.length() > 6 && auth.regionMatches(true, 0, "Basic ", 0, 6)) {
             try {
                 String decoded = new String(Base64.getDecoder().decode(auth.substring(6).trim()), StandardCharsets.UTF_8);
                 int colon = decoded.indexOf(':');
@@ -863,14 +955,24 @@ public class OAuthServletHandler {
     private static Map<String, String> parseFormParams(HttpServletRequest req) throws IOException {
         Map<String, String> result = new HashMap<>();
         String contentType = req.getContentType();
-        if (contentType != null && contentType.toLowerCase().contains("application/json")) {
-            String body = readBody(req);
+        if (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("application/json")) {
+            String body = readBody(req, MAX_OAUTH_BODY_BYTES);
             if (!body.isBlank()) {
-                JsonObject obj = JsonParser.parseString(body).getAsJsonObject();
-                for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
-                    if (entry.getValue().isJsonPrimitive()) {
-                        result.put(entry.getKey(), entry.getValue().getAsString());
+                try {
+                    JsonElement parsed = JsonParser.parseString(body);
+                    if (parsed == null || !parsed.isJsonObject()) {
+                        throw new IllegalArgumentException("Expected JSON object payload");
                     }
+                    JsonObject obj = parsed.getAsJsonObject();
+                    for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+                        if (entry.getValue().isJsonPrimitive()) {
+                            result.put(entry.getKey(), entry.getValue().getAsString());
+                        }
+                    }
+                } catch (IllegalArgumentException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new IllegalArgumentException("Malformed JSON payload", e);
                 }
             }
             return result;
@@ -888,26 +990,40 @@ public class OAuthServletHandler {
         }
 
         // Fallback: parse raw form body directly
-        String body = readBody(req);
+        String body = readBody(req, MAX_OAUTH_BODY_BYTES);
         if (!body.isBlank()) {
             for (String pair : body.split("&")) {
                 int eq = pair.indexOf('=');
                 if (eq > 0) {
-                    String k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8);
-                    String v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
-                    result.put(k, v);
+                    try {
+                        String k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8);
+                        String v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                        result.put(k, v);
+                    } catch (IllegalArgumentException e) {
+                        throw new IllegalArgumentException("Malformed form encoding", e);
+                    }
                 }
             }
         }
         return result;
     }
 
-    private static String readBody(HttpServletRequest req) throws IOException {
+    private static String readBody(HttpServletRequest req, long maxBytes) throws IOException {
+        long contentLength = req.getContentLengthLong();
+        if (contentLength > maxBytes) {
+            throw new PayloadTooLargeException("Request body exceeds maximum allowed size (" + maxBytes + " bytes)");
+        }
         StringBuilder sb = new StringBuilder();
+        char[] buf = new char[4096];
         BufferedReader reader = req.getReader();
-        String line;
-        while ((line = reader.readLine()) != null) {
-            sb.append(line);
+        long totalChars = 0;
+        int read;
+        while ((read = reader.read(buf)) != -1) {
+            totalChars += read;
+            if (totalChars > maxBytes) {
+                throw new PayloadTooLargeException("Request body exceeds maximum allowed size (" + maxBytes + " bytes)");
+            }
+            sb.append(buf, 0, read);
         }
         return sb.toString();
     }
@@ -958,12 +1074,18 @@ public class OAuthServletHandler {
         }
     }
 
-    private static String getClientIp(HttpServletRequest req) {
-        String forwarded = req.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
+    static String getClientIp(HttpServletRequest req) {
+        String remoteAddr = req.getRemoteAddr();
+        if (McpConfig.isTrustProxyHeaders(remoteAddr)) {
+            String forwarded = req.getHeader("X-Forwarded-For");
+            if (forwarded != null && !forwarded.isBlank()) {
+                String candidate = forwarded.split(",")[0].trim();
+                if (!candidate.isEmpty()) {
+                    return candidate;
+                }
+            }
         }
-        return req.getRemoteAddr() != null ? req.getRemoteAddr() : "unknown";
+        return remoteAddr != null ? remoteAddr : "unknown";
     }
 
     private static String trimToNull(String val) {

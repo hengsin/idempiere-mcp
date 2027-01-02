@@ -87,16 +87,21 @@ This project implements a stateless [Model Context Protocol (MCP)](https://model
 - Working with server jobs: https://youtu.be/d5yXvsTKSk4
 
 # Environment Variables & SysConfig
-(OAuth settings check `AD_SysConfig` at client 0 first, then environment variables, then JVM system properties.)
+(Settings check `AD_SysConfig` at client 0 first, then environment variables, then JVM system properties.)
 - `MCP_DISABLE_LEGACY_AUTH`: Disable legacy unauthenticated `initialize`/`tools/list`/`idempiere_auth_create_token` and `_authorization_bearer` on `/mcp/`, enforcing strict OAuth 2.1 / Bearer header auth. Default: `false`.
 - `MCP_PUBLIC_URL`: Optional explicit public origin (e.g., `https://erp.example.com`) used in OAuth metadata and OIDC callback URLs behind reverse proxies. Default: derived from request / forwarded headers.
+- `MCP_REST_BASE_URL`: Optional explicit internal iDempiere REST API base URL (e.g., `http://localhost:8080/api/v1`). Default: derived from incoming servlet local port.
+- `MCP_REST_TIMEOUT_SECONDS`: Timeout in seconds for internal REST API requests. Default: `120`.
+- `MCP_MAX_REQUEST_BODY_BYTES`: Maximum allowed HTTP request body size in bytes for `/mcp/`. Default: `10485760` (10 MB).
+- `MCP_MAX_ATTACHMENT_BYTES`: Maximum allowed size in bytes for attachment and upload chunk payloads. Default: `26214400` (25 MB).
+- `MCP_ALLOWED_FILE_DIRS`: Comma-separated list of server directories allowed for local file path / `file://` attachment and upload inputs. Local file reads are **disabled by default** when unset (use base64 payloads or configure an allowlist).
+- `MCP_ALLOW_REMOTE_FILE_URLS`: Allow fetching `http://` / `https://` URLs for attachment and upload chunk inputs (with SSRF protection blocking loopback/private/link-local addresses). Default: `false`.
+- `MCP_TRUST_PROXY_HEADERS`: Whether to trust `X-Forwarded-For` / forwarded proxy headers. When unset, `X-Forwarded-For` is trusted only from loopback reverse proxies (`127.0.0.1` / `::1`).
 - `MCP_OAUTH_AUTH_CODE_TTL_SECONDS`: Authorization code lifetime in seconds. Default: `120`.
 - `MCP_OAUTH_FLOW_TTL_SECONDS`: Pending browser login/OIDC flow lifetime in seconds. Default: `600`.
 - `MCP_ALLOWED_ROLE_TYPES`: Comma-separated `AD_Role.RoleType` values selectable during OAuth login (`NULL` allows empty role type). Default: `NULL,WS,SS`.
 - `MCP_OAUTH_ALLOWED_REDIRECT_SCHEMES`: Optional comma-separated allow-list for custom native client URI schemes (in addition to `https` and loopback `http`).
 - `MCP_CORS_ORIGIN`: Access-Control-Allow-Origin header value. Default: `*`.
-- `MCP_HEARTBEAT_INTERVAL_MS`: Interval in milliseconds to send heartbeat (ping) messages. Default: `15000` (15 seconds).
-- `MCP_THREAD_POOL_SIZE`: Size of the thread pool for handling requests. Default: `100`.
 
 # Status
 - A proof of concept prototype, use with care.

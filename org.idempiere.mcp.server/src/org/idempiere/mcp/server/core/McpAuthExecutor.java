@@ -43,10 +43,11 @@ public class McpAuthExecutor {
     public static String create(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Create Auth Token", () -> {
             JsonObject body = new JsonObject();
-            body.addProperty("userName", args.get("userName").getAsString());
-            body.addProperty("password", args.get("password").getAsString());
-            if (args.has("parameters") && !args.get("parameters").isJsonNull()) {
-                body.add("parameters", args.get("parameters").getAsJsonObject());
+            body.addProperty("userName", McpExecutorUtils.getRequiredString(args, "userName"));
+            body.addProperty("password", McpExecutorUtils.getRequiredString(args, "password"));
+            JsonObject parameters = McpExecutorUtils.getOptionalJsonObject(args, "parameters");
+            if (parameters != null) {
+                body.add("parameters", parameters);
             }
 
             JsonElement response = client.post("/auth/tokens", body, token);
@@ -66,20 +67,25 @@ public class McpAuthExecutor {
     public static String update(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Update Auth Token", () -> {
             JsonObject body = new JsonObject();
-            if (args.has("clientId") && !args.get("clientId").isJsonNull()) {
-                body.addProperty("clientId", args.get("clientId").getAsString());
+            String clientId = McpExecutorUtils.getOptionalString(args, "clientId");
+            if (!clientId.isEmpty()) {
+                body.addProperty("clientId", clientId);
             }
-            if (args.has("roleId") && !args.get("roleId").isJsonNull()) {
-                body.addProperty("roleId", args.get("roleId").getAsString());
+            String roleId = McpExecutorUtils.getOptionalString(args, "roleId");
+            if (!roleId.isEmpty()) {
+                body.addProperty("roleId", roleId);
             }
-            if (args.has("organizationId") && !args.get("organizationId").isJsonNull()) {
-                body.addProperty("organizationId", args.get("organizationId").getAsString());
+            String organizationId = McpExecutorUtils.getOptionalString(args, "organizationId");
+            if (!organizationId.isEmpty()) {
+                body.addProperty("organizationId", organizationId);
             }
-            if (args.has("warehouseId") && !args.get("warehouseId").isJsonNull()) {
-                body.addProperty("warehouseId", args.get("warehouseId").getAsString());
+            String warehouseId = McpExecutorUtils.getOptionalString(args, "warehouseId");
+            if (!warehouseId.isEmpty()) {
+                body.addProperty("warehouseId", warehouseId);
             }
-            if (args.has("language") && !args.get("language").isJsonNull()) {
-                body.addProperty("language", args.get("language").getAsString());
+            String language = McpExecutorUtils.getOptionalString(args, "language");
+            if (!language.isEmpty()) {
+                body.addProperty("language", language);
             }
 
             JsonElement response = client.put("/auth/tokens", body, token);

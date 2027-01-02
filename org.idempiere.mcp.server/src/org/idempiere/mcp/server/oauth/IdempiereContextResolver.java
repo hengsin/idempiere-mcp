@@ -144,19 +144,20 @@ public class IdempiereContextResolver {
         ServerContext.setCurrentInstance(ctx);
         try {
             boolean useEmail = MSysConfig.getBooleanValue(MSysConfig.USE_EMAIL_FOR_LOGIN, false);
-            String userCol = useEmail ? "u.EMail" : "u.Name";
+            String userExpr = useEmail ? "u.EMail" : "COALESCE(u.LDAPUser,u.Name)";
             String whereRoleType = MRole.getWhereRoleType(getAllowedRoleTypes(), "r");
             StringBuilder sql = new StringBuilder();
             sql.append("SELECT DISTINCT c.AD_Client_ID, c.Name ")
                .append("FROM AD_Client c ")
-               .append("INNER JOIN AD_Role r ON (r.AD_Client_ID=c.AD_Client_ID AND r.IsActive='Y'");
+               .append("INNER JOIN AD_Role r ON (r.AD_Client_ID=c.AD_Client_ID AND r.IsActive='Y' AND r.IsMasterRole='N'");
             if (!Util.isEmpty(whereRoleType, true)) {
                 sql.append(" AND ").append(whereRoleType);
             }
             sql.append(") ")
                .append("INNER JOIN AD_User_Roles ur ON (ur.AD_Role_ID=r.AD_Role_ID AND ur.IsActive='Y') ")
-               .append("INNER JOIN AD_User u ON (u.AD_User_ID=ur.AD_User_ID AND u.IsActive='Y') ")
-               .append("WHERE c.IsActive='Y' AND ").append(userCol).append("=? ");
+               .append("INNER JOIN AD_User u ON (u.AD_User_ID=ur.AD_User_ID AND u.IsActive='Y' AND u.IsLocked='N') ")
+               .append("WHERE c.IsActive='Y' AND ").append(userExpr).append("=? ")
+               .append("AND EXISTS (SELECT 1 FROM AD_Client uc WHERE u.AD_Client_ID=uc.AD_Client_ID AND uc.IsActive='Y') ");
             if (scopedClientId >= 0) {
                 sql.append("AND c.AD_Client_ID=? ");
             }
@@ -222,7 +223,7 @@ public class IdempiereContextResolver {
             }
             Env.setContext(ctx, Env.AD_CLIENT_ID, clientId);
             MUser user = MUser.get(ctx, userName);
-            if (user == null || !user.isActive()) {
+            if (user == null || !user.isActive() || user.isLocked()) {
                 return List.of();
             }
             Env.setContext(ctx, Env.AD_USER_ID, user.getAD_User_ID());
@@ -260,7 +261,7 @@ public class IdempiereContextResolver {
             }
             Env.setContext(ctx, Env.AD_CLIENT_ID, clientId);
             MUser user = MUser.get(ctx, userName);
-            if (user == null || !user.isActive()) {
+            if (user == null || !user.isActive() || user.isLocked()) {
                 return List.of();
             }
             Env.setContext(ctx, Env.AD_USER_ID, user.getAD_User_ID());
@@ -402,8 +403,8 @@ public class IdempiereContextResolver {
 
             Env.setContext(ctx, Env.AD_CLIENT_ID, clientId);
             MUser user = MUser.get(ctx, userName);
-            if (user == null || !user.isActive()) {
-                throw new SecurityException("Invalid or inactive user");
+            if (user == null || !user.isActive() || user.isLocked()) {
+                throw new SecurityException("Invalid, inactive, or locked user");
             }
             Env.setContext(ctx, Env.AD_USER_ID, user.getAD_User_ID());
 
@@ -465,7 +466,7 @@ public class IdempiereContextResolver {
         }
     }
 
-    private static boolean isRoleAllowed(Properties ctx, String userName, int clientId, int roleId) {
+    static boolean isRoleAllowed(Properties ctx, String userName, int clientId, int roleId) {
         MClient client = MClient.get(ctx, clientId);
         if (client == null || !client.isActive()) {
             return false;

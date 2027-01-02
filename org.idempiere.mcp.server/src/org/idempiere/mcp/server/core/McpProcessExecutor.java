@@ -25,9 +25,6 @@
 **********************************************************************/
 package org.idempiere.mcp.server.core;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-
 import org.idempiere.mcp.server.client.RestApiClient;
 
 import com.google.gson.JsonElement;
@@ -37,8 +34,9 @@ public class McpProcessExecutor {
 
     public static String getProcessInfoTool(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get Process Info", () -> {
-            String processSlug = McpExecutorUtils.slugify(args.get("process_value").getAsString());
-            String path = "/processes/" + URLEncoder.encode(processSlug, StandardCharsets.UTF_8);
+            String processSlug = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "process_value")), "process_value");
+            String path = "/processes/" + processSlug;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -46,11 +44,12 @@ public class McpProcessExecutor {
 
     public static String runProcess(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Run Process", () -> {
-            String processId = McpExecutorUtils.slugify(args.get("process_value").getAsString());
-            JsonObject params = args.has("parameters") ? args.get("parameters").getAsJsonObject() : new JsonObject();
+            String processId = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "process_value")), "process_value");
+            JsonObject params = McpExecutorUtils.getOptionalJsonObject(args, "parameters");
 
-            JsonObject payload = params.size() > 0 ? params : new JsonObject();
-            if (args.has("record_id")) {
+            JsonObject payload = params != null ? params.deepCopy() : new JsonObject();
+            if (args != null && args.has("record_id") && !args.get("record_id").isJsonNull()) {
                 payload.add("record-id", args.get("record_id"));
             }
 
@@ -69,8 +68,8 @@ public class McpProcessExecutor {
 
     public static String get_server_job(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get Server Job", () -> {
-            String serverId = args.get("server_id").getAsString();
-            String path = "/servers/" + URLEncoder.encode(serverId, StandardCharsets.UTF_8);
+            String serverId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "server_id"), "server_id");
+            String path = "/servers/" + serverId;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -78,8 +77,8 @@ public class McpProcessExecutor {
 
     public static String get_server_job_logs(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get Server Job Logs", () -> {
-            String serverId = args.get("server_id").getAsString();
-            String path = "/servers/" + URLEncoder.encode(serverId, StandardCharsets.UTF_8) + "/logs";
+            String serverId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "server_id"), "server_id");
+            String path = "/servers/" + serverId + "/logs";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -87,8 +86,8 @@ public class McpProcessExecutor {
 
     public static String toggle_server_job_state(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Toggle Server Job State", () -> {
-            String serverId = args.get("server_id").getAsString();
-            String path = "/servers/" + URLEncoder.encode(serverId, StandardCharsets.UTF_8) + "/state";
+            String serverId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "server_id"), "server_id");
+            String path = "/servers/" + serverId + "/state";
             JsonElement response = client.post(path, new JsonObject(), token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -96,8 +95,8 @@ public class McpProcessExecutor {
 
     public static String run_server_job(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Run Server Job", () -> {
-            String serverId = args.get("server_id").getAsString();
-            String path = "/servers/" + URLEncoder.encode(serverId, StandardCharsets.UTF_8) + "/run";
+            String serverId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "server_id"), "server_id");
+            String path = "/servers/" + serverId + "/run";
             JsonElement response = client.post(path, new JsonObject(), token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -113,8 +112,8 @@ public class McpProcessExecutor {
 
     public static String get_scheduler_details(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get Scheduler Details", () -> {
-            String schedulerId = args.get("scheduler_id").getAsString();
-            String path = "/servers/schedulers/" + URLEncoder.encode(schedulerId, StandardCharsets.UTF_8);
+            String schedulerId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "scheduler_id"), "scheduler_id");
+            String path = "/servers/schedulers/" + schedulerId;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -122,21 +121,19 @@ public class McpProcessExecutor {
 
     public static String create_scheduler_job(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Create Scheduler Job", () -> {
-            String schedulerId = args.get("scheduler_id").getAsString();
-            String path = "/servers/schedulers/" + URLEncoder.encode(schedulerId, StandardCharsets.UTF_8);
+            String schedulerId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "scheduler_id"), "scheduler_id");
+            String path = "/servers/schedulers/" + schedulerId;
             JsonElement response = client.post(path, new JsonObject(), token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
     }
 
     public static String delete_scheduler_job(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String schedulerId = args.get("scheduler_id").getAsString();
-            String path = "/servers/schedulers/" + URLEncoder.encode(schedulerId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Delete Scheduler Job", () -> {
+            String schedulerId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "scheduler_id"), "scheduler_id");
+            String path = "/servers/schedulers/" + schedulerId;
             JsonElement response = client.delete(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Delete Scheduler Job Error: " + e.getMessage());
-        }
+        });
     }
 }

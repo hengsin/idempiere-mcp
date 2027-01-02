@@ -30,6 +30,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpRequest.BodyPublishers;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.logging.Level;
@@ -38,8 +39,8 @@ import org.compiere.util.CLogger;
 import org.compiere.util.Util;
 import org.idempiere.mcp.server.config.McpConfig;
 import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -49,6 +50,9 @@ public class RestApiClient {
     public static final String HEADER_ADEMPIERE_SYS = "X-ID-AdempiereSys";
     public static final String HEADER_MIGRATION_SCRIPT_COMMENT = "X-ID-MigrationScriptComment";
 
+    public record BinaryResponse(byte[] data, String contentType) {
+    }
+
     private final CLogger log = CLogger.getCLogger(RestApiClient.class);
     private final HttpClient client;
     private final Gson gson;
@@ -57,8 +61,9 @@ public class RestApiClient {
         this.client = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(20))
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
-        this.gson = new GsonBuilder().setPrettyPrinting().create();
+        this.gson = new Gson();
     }
 
     public JsonElement get(String path, String token) throws Exception {
@@ -94,7 +99,19 @@ public class RestApiClient {
     }
 
     public byte[] getBinary(String path, String token, String accept) throws Exception {
+        return executeBinary("GET", path, null, token, accept).data();
+    }
+
+    public BinaryResponse getBinaryWithContentType(String path, String token, String accept) throws Exception {
         return executeBinary("GET", path, null, token, accept);
+    }
+
+    private String resolveUrl(String path) {
+        String baseUrl = McpConfig.getBaseUrl();
+        if (Util.isEmpty(baseUrl, true)) {
+            throw new IllegalStateException("REST API base URL is not initialized");
+        }
+        return baseUrl + (path.startsWith("/") ? path : "/" + path);
     }
 
     private HttpRequest.Builder createBuilder(String path, String token, String accept) {
@@ -102,7 +119,7 @@ public class RestApiClient {
     }
 
     private HttpRequest.Builder createBuilder(String path, String token, String accept, Map<String, String> headers) {
-        String url = McpConfig.getBaseUrl() + (path.startsWith("/") ? path : "/" + path);
+        String url = resolveUrl(path);
 
         if (log.isLoggable(Level.FINE)) {
             log.fine("Creating request for URL: " + url);
@@ -110,16 +127,17 @@ public class RestApiClient {
 
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
-                .header("Accept", accept != null ? accept : "application/json");
+                .timeout(Duration.ofSeconds(McpConfig.getRestTimeoutSeconds()))
+                .setHeader("Accept", accept != null ? accept : "application/json");
 
         if (!Util.isEmpty(token, true)) {
-            builder.header("Authorization", "Bearer " + token);
+            builder.setHeader("Authorization", "Bearer " + token);
         }
 
         if (headers != null) {
             for (Map.Entry<String, String> entry : headers.entrySet()) {
                 if (!Util.isEmpty(entry.getKey(), true) && !Util.isEmpty(entry.getValue(), true)) {
-                    builder.header(entry.getKey(), entry.getValue());
+                    builder.setHeader(entry.getKey(), entry.getValue());
                 }
             }
         }
@@ -133,113 +151,130 @@ public class RestApiClient {
 
     private JsonElement execute(String method, String path, JsonObject body, String token, Map<String, String> headers) throws Exception {
         HttpRequest.Builder builder = createBuilder(path, token, "application/json", headers);
-        builder.header("Content-Type", "application/json");
+        if ("POST".equals(method) || "PUT".equals(method)) {
+            builder.setHeader("Content-Type", "application/json");
+        }
         setRequestMethod(builder, method, body);
 
-        if (log.isLoggable(Level.INFO)) {
-            log.info("Executing " + method + " " + path);
+        if (log.isLoggable(Level.FINE)) {
+            log.fine("Executing " + method + " " + path);
         }
 
-        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         return handleResponse(response);
     }
 
     private String executeRaw(String method, String path, JsonObject body, String token, String accept)
             throws Exception {
         HttpRequest.Builder builder = createBuilder(path, token, accept);
-        builder.header("Content-Type", "application/json");
+        if ("POST".equals(method) || "PUT".equals(method)) {
+            builder.setHeader("Content-Type", "application/json");
+        }
         setRequestMethod(builder, method, body);
 
-        if (log.isLoggable(Level.INFO)) {
-            log.info("Executing Raw " + method + " " + path);
+        if (log.isLoggable(Level.FINE)) {
+            log.fine("Executing Raw " + method + " " + path);
         }
 
-        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         checkResponse(response);
         return response.body();
     }
 
-    private byte[] executeBinary(String method, String path, JsonObject body, String token, String accept)
+    private BinaryResponse executeBinary(String method, String path, JsonObject body, String token, String accept)
             throws Exception {
         HttpRequest.Builder builder = createBuilder(path, token, accept);
-        builder.header("Content-Type", "application/json");
+        if ("POST".equals(method) || "PUT".equals(method)) {
+            builder.setHeader("Content-Type", "application/json");
+        }
         setRequestMethod(builder, method, body);
 
-        if (log.isLoggable(Level.INFO)) {
-            log.info("Executing Binary " + method + " " + path);
+        if (log.isLoggable(Level.FINE)) {
+            log.fine("Executing Binary " + method + " " + path);
         }
 
         HttpResponse<byte[]> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
 
         if (response.statusCode() >= 300) {
-            String errorBody = new String(response.body());
+            String errorBody = response.body() != null
+                    ? new String(response.body(), StandardCharsets.UTF_8) : "";
             throw new McpApiException(response.statusCode(), errorBody);
         }
-        return response.body();
+        String contentType = response.headers().firstValue("Content-Type")
+                .map(ct -> {
+                    int semi = ct.indexOf(';');
+                    return (semi >= 0 ? ct.substring(0, semi) : ct).trim();
+                })
+                .filter(ct -> !ct.isEmpty())
+                .orElse(null);
+        return new BinaryResponse(response.body(), contentType);
     }
 
     public JsonElement putBinary(String path, byte[] data, String token, Map<String, String> headers)
             throws Exception {
-        // Use createBuilder but we might need to override headers or add them
-        // createBuilder sets Accept if we pass it, but here we might not care about
-        // Accept or it's default
-        HttpRequest.Builder builder = createBuilder(path, token, null);
+        HttpRequest.Builder builder = createBuilder(path, token, "application/json", headers);
 
+        boolean hasContentType = false;
         if (headers != null) {
-            for (Map.Entry<String, String> entry : headers.entrySet()) {
-                builder.header(entry.getKey(), entry.getValue());
+            for (String key : headers.keySet()) {
+                if ("Content-Type".equalsIgnoreCase(key)) {
+                    hasContentType = true;
+                    break;
+                }
             }
         }
-
-        if (headers == null || !headers.containsKey("Content-Type")) {
-            builder.header("Content-Type", "application/octet-stream");
+        if (!hasContentType) {
+            builder.setHeader("Content-Type", "application/octet-stream");
         }
 
         builder.PUT(BodyPublishers.ofByteArray(data));
 
-        if (log.isLoggable(Level.INFO)) {
-            log.info("Executing PUT Binary " + path);
+        if (log.isLoggable(Level.FINE)) {
+            log.fine("Executing PUT Binary " + path);
         }
 
-        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         return handleResponse(response);
     }
 
     public String login(String userName, String password) throws Exception {
-        String url = McpConfig.getBaseUrl() + "/auth/tokens";
+        String url = resolveUrl("/auth/tokens");
         JsonObject body = new JsonObject();
         body.addProperty("userName", userName);
         body.addProperty("password", password);
 
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .POST(BodyPublishers.ofString(gson.toJson(body)));
+                .timeout(Duration.ofSeconds(McpConfig.getRestTimeoutSeconds()))
+                .setHeader("Accept", "application/json")
+                .setHeader("Content-Type", "application/json")
+                .POST(BodyPublishers.ofString(gson.toJson(body), StandardCharsets.UTF_8));
 
-        if (log.isLoggable(Level.INFO)) {
-            log.info("Logging in user: " + userName);
+        if (log.isLoggable(Level.FINE)) {
+            log.fine("Logging in user: " + userName);
         }
 
-        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
 
         if (response.statusCode() >= 300) {
             throw new McpApiException(response.statusCode(), response.body());
         }
 
-        JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
-        if (json.has("token")) {
-            return json.get("token").getAsString();
-        } else {
-            throw new McpApiException(response.statusCode(), "Token not found in login response: " + response.body());
+        JsonElement parsed = JsonParser.parseString(response.body());
+        if (parsed != null && parsed.isJsonObject()) {
+            JsonObject json = parsed.getAsJsonObject();
+            if (json.has("token") && json.get("token").isJsonPrimitive()) {
+                return json.get("token").getAsString();
+            }
         }
+        throw new McpApiException(response.statusCode(), "Token not found in login response");
     }
 
     private void setRequestMethod(HttpRequest.Builder builder, String method, JsonObject body) {
         if ("POST".equals(method)) {
-            builder.POST(BodyPublishers.ofString(gson.toJson(body != null ? body : new JsonObject())));
+            builder.POST(BodyPublishers.ofString(gson.toJson(body != null ? body : new JsonObject()), StandardCharsets.UTF_8));
         } else if ("PUT".equals(method)) {
-            builder.PUT(BodyPublishers.ofString(gson.toJson(body != null ? body : new JsonObject())));
+            builder.PUT(BodyPublishers.ofString(gson.toJson(body != null ? body : new JsonObject()), StandardCharsets.UTF_8));
         } else if ("DELETE".equals(method)) {
             builder.DELETE();
         } else {
@@ -253,8 +288,8 @@ public class RestApiClient {
             if (response.body() instanceof String) {
                 bodyStr = (String) response.body();
             } else if (response.body() instanceof byte[]) {
-                bodyStr = new String((byte[]) response.body());
-            } else {
+                bodyStr = new String((byte[]) response.body(), StandardCharsets.UTF_8);
+            } else if (response.body() != null) {
                 bodyStr = String.valueOf(response.body());
             }
             throw new McpApiException(response.statusCode(), bodyStr);
@@ -263,6 +298,10 @@ public class RestApiClient {
 
     private JsonElement handleResponse(HttpResponse<String> response) throws McpApiException {
         checkResponse(response);
-        return JsonParser.parseString(response.body());
+        String body = response.body();
+        if (body == null || body.isBlank()) {
+            return JsonNull.INSTANCE;
+        }
+        return JsonParser.parseString(body);
     }
 }

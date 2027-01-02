@@ -95,9 +95,11 @@ public class WellKnownRootRegistrar {
             return;
         }
 
+        ContextHandler prHandler = null;
+        ContextHandler asHandler = null;
         try {
-            ContextHandler prHandler = createContextHandler(PROTECTED_RESOURCE_CONTEXT, new ProtectedResourceHandler());
-            ContextHandler asHandler = createContextHandler(AUTH_SERVER_CONTEXT, new AuthServerHandler());
+            prHandler = createContextHandler(PROTECTED_RESOURCE_CONTEXT, new ProtectedResourceHandler());
+            asHandler = createContextHandler(AUTH_SERVER_CONTEXT, new AuthServerHandler());
 
             prHandler.setServer(srv);
             asHandler.setServer(srv);
@@ -116,6 +118,9 @@ public class WellKnownRootRegistrar {
                         + PROTECTED_RESOURCE_CONTEXT + ", " + AUTH_SERVER_CONTEXT);
             }
         } catch (Exception e) {
+            stopAndRemove(contexts, prHandler);
+            stopAndRemove(contexts, asHandler);
+            contexts.mapContexts();
             log.log(Level.WARNING, "Failed to mount root /.well-known OAuth handlers", e);
         }
     }
@@ -264,7 +269,11 @@ public class WellKnownRootRegistrar {
                 int slash = rest.indexOf('/');
                 String raw = slash >= 0 ? rest.substring(0, slash) : rest;
                 if (!raw.isBlank()) {
-                    return URLDecoder.decode(raw, StandardCharsets.UTF_8);
+                    try {
+                        return URLDecoder.decode(raw, StandardCharsets.UTF_8);
+                    } catch (IllegalArgumentException e) {
+                        return null;
+                    }
                 }
             }
             return null;

@@ -25,13 +25,13 @@
 **********************************************************************/
 package org.idempiere.mcp.server.web;
 
+import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
@@ -93,52 +93,29 @@ public class McpServlet extends HttpServlet {
 	public static final int ERROR_UNSUPPORTED_PROTOCOL_VERSION = -32022;
 	public static final int ERROR_SERVICE_NOT_FOUND = -32000;
 
-	// Environment variable names
-	private static final String ENV_MCP_CORS_ORIGIN = "MCP_CORS_ORIGIN";
-	private static final String ENV_THREAD_POOL_SIZE = "MCP_THREAD_POOL_SIZE";
-
-	// Configurable values
-	private String corsOrigin = "*";
-	private int threadPoolSize = 100;
 	private static final CLogger log = CLogger.getCLogger(McpServlet.class);
 
-	private ExecutorService requestExecutor;
+	private static final class PayloadTooLargeException extends IOException {
+		private static final long serialVersionUID = 1L;
+
+		PayloadTooLargeException(String message) {
+			super(message);
+		}
+	}
 
 	@Override
 	public void init() throws ServletException {
 		super.init();
-		// load configuration from environment variables
-		loadConfigFromEnv();
-		requestExecutor = Executors.newFixedThreadPool(threadPoolSize);
 		if (log.isLoggable(Level.INFO))
-			log.info("Stateless MCP Servlet initialized. Protocols=[" + LEGACY_MCP_PROTOCOL_VERSION + "," 
-				+ DEFAULT_MCP_PROTOCOL_VERSION + "], threadPool=" + threadPoolSize);
+			log.info("Stateless MCP Servlet initialized. Protocols=[" + LEGACY_MCP_PROTOCOL_VERSION + ","
+				+ DEFAULT_MCP_PROTOCOL_VERSION + "]");
 	}
 
 	@Override
 	public void destroy() {
-		if (requestExecutor != null) {
-			requestExecutor.shutdownNow();
-		}
 		super.destroy();
 		if (log.isLoggable(Level.INFO))
 			log.info("MCP Servlet destroyed.");
-	}
-
-	private void loadConfigFromEnv() {
-		try {
-			String cors = System.getenv(ENV_MCP_CORS_ORIGIN);
-			if (cors != null && !cors.trim().isEmpty()) {
-				corsOrigin = cors.trim();
-			}
-
-			String tpSize = System.getenv(ENV_THREAD_POOL_SIZE);
-			if (tpSize != null && !tpSize.trim().isEmpty()) {
-				threadPoolSize = Integer.parseInt(tpSize.trim());
-			}
-		} catch (Exception e) {
-			log.log(Level.WARNING, "Failed to load MCP servlet config from environment", e);
-		}
 	}
 
 	private String extractHeaderToken(HttpServletRequest req) {
@@ -165,7 +142,8 @@ public class McpServlet extends HttpServlet {
 				|| method.startsWith("notifications/")) {
 			return true;
 		}
-		if ("tools/call".equals(method) && params != null && params.has("name") && !params.get("name").isJsonNull()) {
+		if ("tools/call".equals(method) && params != null && params.has("name")
+				&& !params.get("name").isJsonNull() && params.get("name").isJsonPrimitive()) {
 			return "idempiere_auth_create_token".equals(params.get("name").getAsString());
 		}
 		return false;
@@ -199,7 +177,7 @@ public class McpServlet extends HttpServlet {
 				String key = AUTHORIZATION_BEARER_ARGUMENT;
 				JsonObject arguments = params.getAsJsonObject("arguments");
 				if (arguments.has(key) && !arguments.get(key).isJsonNull()) {
-					// extract and remove token from further processing						
+					// extract and remove token from further processing
 					JsonElement el = arguments.remove(key);
 					if (el.isJsonPrimitive()) {
 						String val = el.getAsString();
@@ -210,28 +188,25 @@ public class McpServlet extends HttpServlet {
 				}
 			}
 		}
-		
+
 		return null;
 	}
 
 	@Override
 	protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
-		if (isPrintRequest()) {
-			String body = null;
-			try {
-				body = readBody(req);
-			} catch (Exception e) {
-				body = "<error reading body: " + e.getMessage() + ">";
-			}
-			printRequest(req, body);
-		}
-		
 		buildRestBaseURL(req);
 
 		String path = req.getPathInfo();
 		if (OAuthServletHandler.isOAuthPath(path)) {
+			if (isPrintRequest()) {
+				printRequest(req, null);
+			}
 			OAuthServletHandler.handleGet(req, resp);
 			return;
+		}
+
+		if (isPrintRequest()) {
+			printRequest(req, null);
 		}
 
 		setCommonResponseHeader(resp);
@@ -247,8 +222,6 @@ public class McpServlet extends HttpServlet {
 	}
 
 	private void doGetStatus(HttpServletResponse resp) {
-		resp.setContentType(APPLICATION_JSON_CONTENT_TYPE);
-		setCommonResponseHeader(resp);
 		JsonObject json = new JsonObject();
 		JsonArray protocols = new JsonArray();
 		protocols.add(LEGACY_MCP_PROTOCOL_VERSION);
@@ -256,13 +229,15 @@ public class McpServlet extends HttpServlet {
 		json.add("supportedProtocolVersions", protocols);
 		json.addProperty("status", "running");
 		json.addProperty("timestamp", System.currentTimeMillis());
-		writeJson(resp, json);
+		writeJsonResponse(resp, json.toString(), HttpServletResponse.SC_OK);
 	}
 
 	private void setCommonResponseHeader(HttpServletResponse resp) {
 		resp.setCharacterEncoding("UTF-8");
 		resp.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-		resp.setHeader("Access-Control-Allow-Origin", corsOrigin);
+		resp.setHeader("X-Content-Type-Options", "nosniff");
+		resp.setHeader("Referrer-Policy", "no-referrer");
+		resp.setHeader("Access-Control-Allow-Origin", McpConfig.getCorsOrigin());
 		resp.setHeader("Access-Control-Expose-Headers",
 				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Mcp-Session-Id, WWW-Authenticate, Content-Type");
 		// Prevent buffering in proxies/reverse proxies
@@ -270,7 +245,7 @@ public class McpServlet extends HttpServlet {
 	}
 
 	private static final AtomicReference<String> restBaseUrl = new AtomicReference<>(null);
-	
+
 	/**
 	 * Build REST Base URL
 	 * @param req
@@ -287,14 +262,14 @@ public class McpServlet extends HttpServlet {
 			// Construct the base URL, handling default ports
 			StringBuilder urlBuilder = new StringBuilder();
 			urlBuilder.append(scheme).append("://").append(host);
-			if (port != -1 && !((scheme.equals("http") && port == 80) || (scheme.equals("https") && port == 443))) {
+			if (port > 0 && !((scheme.equals("http") && port == 80) || (scheme.equals("https") && port == 443))) {
 				urlBuilder.append(":").append(port);
 			}
 			urlBuilder.append("/api/v1");
-			restBaseUrl.set(urlBuilder.toString());
-		}		
+			restBaseUrl.compareAndSet(null, urlBuilder.toString());
+		}
 	}
-	
+
 	/**
 	 * Get REST base URL constructed from the initial request
 	 * @return REST Base URL
@@ -302,7 +277,7 @@ public class McpServlet extends HttpServlet {
 	public static String getRestBaseURL() {
 		return restBaseUrl.get();
 	}
-	
+
 	@Override
 	protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
 		buildRestBaseURL(req);
@@ -313,12 +288,21 @@ public class McpServlet extends HttpServlet {
 			return;
 		}
 
-		String jsonBody = readBody(req);
+		setCommonResponseHeader(resp);
+
+		String jsonBody;
+		try {
+			jsonBody = readBody(req, McpConfig.getMaxRequestBodyBytes());
+		} catch (PayloadTooLargeException e) {
+			JsonObject err = new JsonObject();
+			err.addProperty("error", "payload_too_large");
+			err.addProperty("error_description", e.getMessage());
+			writeJsonResponse(resp, err.toString(), HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE);
+			return;
+		}
 		if (isPrintRequest()) {
 			printRequest(req, jsonBody);
 		}
-		
-		setCommonResponseHeader(resp);
 
 		boolean strictOAuth = McpConfig.isLegacyAuthDisabled() || isSsoAlias(req);
 		String headerToken = extractHeaderToken(req);
@@ -352,9 +336,14 @@ public class McpServlet extends HttpServlet {
 		}
 
 		JsonElement idElement = jsonObject.get("id");
+		if (idElement != null && !idElement.isJsonNull() && !idElement.isJsonPrimitive()) {
+			sendJsonRpcError(resp, null, ERROR_INVALID_REQUEST, "Invalid 'id' property: must be a string, number, or null");
+			return;
+		}
 
-		if (!jsonObject.has("method") || jsonObject.get("method").isJsonNull()) {
-			sendJsonRpcError(resp, idElement, ERROR_INVALID_REQUEST, "Missing required 'method' property");
+		if (!jsonObject.has("method") || jsonObject.get("method").isJsonNull()
+				|| !jsonObject.get("method").isJsonPrimitive()) {
+			sendJsonRpcError(resp, idElement, ERROR_INVALID_REQUEST, "Missing or invalid required 'method' property");
 			return;
 		}
 
@@ -367,7 +356,9 @@ public class McpServlet extends HttpServlet {
 		String metaVersion = null;
 		if (params.has("_meta") && params.get("_meta").isJsonObject()) {
 			JsonObject meta = params.getAsJsonObject("_meta");
-			if (meta.has("io.modelcontextprotocol/protocolVersion") && !meta.get("io.modelcontextprotocol/protocolVersion").isJsonNull()) {
+			if (meta.has("io.modelcontextprotocol/protocolVersion")
+					&& !meta.get("io.modelcontextprotocol/protocolVersion").isJsonNull()
+					&& meta.get("io.modelcontextprotocol/protocolVersion").isJsonPrimitive()) {
 				metaVersion = meta.get("io.modelcontextprotocol/protocolVersion").getAsString();
 			}
 		}
@@ -375,7 +366,7 @@ public class McpServlet extends HttpServlet {
 		if (requestedVersion != null && !LEGACY_MCP_PROTOCOL_VERSION.equals(requestedVersion)
 			 && !DEFAULT_MCP_PROTOCOL_VERSION.equals(requestedVersion)) {
 			sendJsonRpcError(resp, idElement, ERROR_UNSUPPORTED_PROTOCOL_VERSION,
-					"Unsupported protocol version: " + requestedVersion + ". Supported versions: " 
+					"Unsupported protocol version: " + requestedVersion + ". Supported versions: "
 					+ LEGACY_MCP_PROTOCOL_VERSION + ", " + DEFAULT_MCP_PROTOCOL_VERSION);
 			return;
 		}
@@ -393,9 +384,9 @@ public class McpServlet extends HttpServlet {
 		String headerName = req.getHeader(MCP_NAME_HEADER);
 		if (headerName != null && !headerName.trim().isEmpty()) {
 			String targetName = null;
-			if (params.has("name") && !params.get("name").isJsonNull()) {
+			if (params.has("name") && !params.get("name").isJsonNull() && params.get("name").isJsonPrimitive()) {
 				targetName = params.get("name").getAsString();
-			} else if (params.has("uri") && !params.get("uri").isJsonNull()) {
+			} else if (params.has("uri") && !params.get("uri").isJsonNull() && params.get("uri").isJsonPrimitive()) {
 				targetName = params.get("uri").getAsString();
 			}
 			if (targetName != null && !headerName.trim().equals(targetName)) {
@@ -419,24 +410,37 @@ public class McpServlet extends HttpServlet {
 			return;
 		}
 
-		executeRequest(req, token, headerToken != null, jsonObject, resp);
+		executeRequest(req, token, headerToken != null, jsonObject, idElement, resp);
 	}
 
-	private String readBody(HttpServletRequest req) throws IOException {
+	private String readBody(HttpServletRequest req, long maxBytes) throws IOException {
+		long contentLength = req.getContentLengthLong();
+		if (contentLength > maxBytes) {
+			throw new PayloadTooLargeException("Request body exceeds maximum allowed size (" + maxBytes + " bytes)");
+		}
 		StringBuilder sb = new StringBuilder();
-		String line;
-		java.io.BufferedReader reader = req.getReader();
-		while ((line = reader.readLine()) != null)
-			sb.append(line);
+		char[] buf = new char[4096];
+		BufferedReader reader = req.getReader();
+		long totalChars = 0;
+		int read;
+		while ((read = reader.read(buf)) != -1) {
+			totalChars += read;
+			if (totalChars > maxBytes) {
+				throw new PayloadTooLargeException("Request body exceeds maximum allowed size (" + maxBytes + " bytes)");
+			}
+			sb.append(buf, 0, read);
+		}
 		return sb.toString();
 	}
 
 	private void executeRequest(HttpServletRequest req, String token, boolean usedHeaderToken,
-			JsonObject jsonObject, HttpServletResponse resp) {
-		if (log.isLoggable(Level.INFO) && jsonObject != null) {
-			log.info("MCP executeRequest - method=" + (jsonObject.has("method") ? jsonObject.get("method").getAsString() : "unknown"));
+			JsonObject jsonObject, JsonElement idElement, HttpServletResponse resp) {
+		String method = (jsonObject != null && jsonObject.has("method") && jsonObject.get("method").isJsonPrimitive())
+				? jsonObject.get("method").getAsString() : "unknown";
+		if (log.isLoggable(Level.FINE)) {
+			log.fine("MCP executeRequest - method=" + method);
 		}
-		
+
 		IMcpService service = Service.locator().locate(IMcpService.class).getService();
 		String response = null;
 		boolean propagate401 = usedHeaderToken || McpConfig.isLegacyAuthDisabled() || isSsoAlias(req);
@@ -444,32 +448,36 @@ public class McpServlet extends HttpServlet {
 			if (service != null) {
 				McpExecutorUtils.setPropagateUnauthorized(propagate401);
 				try {
-					log.info("MCP calling service.processRequest...");
 					response = service.processRequest(jsonObject, token);
-					log.info("MCP service returned response: " + (response != null ? response.substring(0, Math.min(200, response.length())) + "..." : "null"));
+					if (log.isLoggable(Level.FINE)) {
+						log.fine("MCP service returned response for method=" + method
+								+ ", length=" + (response != null ? response.length() : 0));
+					}
 				} catch (McpExecutorUtils.UnauthorizedApiException e) {
 					sendUnauthorized(req, resp, "invalid_token", "The access token is invalid or expired");
 					return;
 				} catch (Exception e) {
-					log.log(Level.WARNING, "MCP Execution Failed", e);
-					response = createErrorJson(-32603, "Internal Error");
+					log.log(Level.WARNING, "MCP Execution Failed for method=" + method, e);
+					response = createErrorJson(idElement, ERROR_INTERNAL, "Internal Error");
 				} finally {
 					McpExecutorUtils.setPropagateUnauthorized(false);
 				}
 			} else {
 				log.warning("MCP Service not found!");
-				response = createErrorJson(-32000, "OSGi Service Not Found");
+				response = createErrorJson(idElement, ERROR_SERVICE_NOT_FOUND, "OSGi Service Not Found");
 			}
 		} catch (Exception e) {
 			log.log(Level.WARNING, "MCP Processing Error", e);
-			response = createErrorJson(-32603, "Internal error: " + e.getMessage());
+			response = createErrorJson(idElement, ERROR_INTERNAL, "Internal Error");
 		}
 
 		if (response != null) {
 			writeJsonResponse(resp, response, HttpServletResponse.SC_OK);
 		} else {
 			// Notifications don't require JSON-RPC response, send 202 Accepted
-			log.info("MCP notification processed, sending 202 Accepted");
+			if (log.isLoggable(Level.FINE)) {
+				log.fine("MCP notification processed, sending 202 Accepted");
+			}
 			try {
 				resp.setStatus(HttpServletResponse.SC_ACCEPTED);
 				resp.flushBuffer();
@@ -480,19 +488,7 @@ public class McpServlet extends HttpServlet {
 	}
 
 	private void sendJsonRpcError(HttpServletResponse resp, JsonElement idElement, int code, String message) {
-		JsonObject json = new JsonObject();
-		json.addProperty("jsonrpc", "2.0");
-		if (idElement != null && !idElement.isJsonNull()) {
-			json.add("id", idElement);
-		} else {
-			json.add("id", JsonNull.INSTANCE);
-		}
-		JsonObject error = new JsonObject();
-		error.addProperty("code", code);
-		error.addProperty("message", message);
-		json.add("error", error);
-
-		writeJsonResponse(resp, json.toString(), HttpServletResponse.SC_OK);
+		writeJsonResponse(resp, createErrorJson(idElement, code, message), HttpServletResponse.SC_OK);
 	}
 
 	private void writeJsonResponse(HttpServletResponse resp, String jsonContent, int statusCode) {
@@ -508,10 +504,14 @@ public class McpServlet extends HttpServlet {
 		}
 	}
 
-	private String createErrorJson(int code, String message) {
+	private String createErrorJson(JsonElement idElement, int code, String message) {
 		JsonObject json = new JsonObject();
 		json.addProperty("jsonrpc", "2.0");
-		json.add("id", JsonNull.INSTANCE);
+		if (idElement != null && !idElement.isJsonNull()) {
+			json.add("id", idElement);
+		} else {
+			json.add("id", JsonNull.INSTANCE);
+		}
 		JsonObject error = new JsonObject();
 		error.addProperty("code", code);
 		error.addProperty("message", message);
@@ -527,23 +527,13 @@ public class McpServlet extends HttpServlet {
 			OAuthServletHandler.handleOptions(req, resp);
 			return;
 		}
-		resp.setHeader("Access-Control-Allow-Origin", corsOrigin);
+		resp.setHeader("Access-Control-Allow-Origin", McpConfig.getCorsOrigin());
 		resp.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 		resp.setHeader("Access-Control-Allow-Headers",
 				"Content-Type, Authorization, " + MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Mcp-Session-Id, Last-Event-ID, " + X_MCP_HEADER);
 		resp.setHeader("Access-Control-Expose-Headers",
 				MCP_PROTOCOL_VERSION_HEADER + ", " + MCP_METHOD_HEADER + ", " + MCP_NAME_HEADER + ", Mcp-Session-Id, WWW-Authenticate, Content-Type");
 		resp.setStatus(HttpServletResponse.SC_OK);
-	}
-
-	private void writeJson(HttpServletResponse resp, JsonObject obj) {
-		try {
-			PrintWriter writer = resp.getWriter();
-			writer.write(obj.toString());
-			writer.flush();
-		} catch (IOException e) {
-			log.saveError("Failed to write JSON response", e);
-		}
 	}
 
 	@Override
@@ -562,7 +552,7 @@ public class McpServlet extends HttpServlet {
 		sb.append("Method: ").append(req.getMethod()).append("\n");
 		sb.append("URL: ").append(req.getRequestURL());
 		if (req.getQueryString() != null && !req.getQueryString().isEmpty()) {
-			sb.append("?").append(req.getQueryString());
+			sb.append("?").append(redactQueryString(req.getQueryString()));
 		}
 		sb.append("\n");
 		sb.append("Protocol: ").append(req.getProtocol()).append("\n");
@@ -605,18 +595,46 @@ public class McpServlet extends HttpServlet {
 		System.out.println(sb.toString());
 	}
 
+	static String redactQueryString(String queryString) {
+		if (queryString == null || queryString.isEmpty()) {
+			return queryString;
+		}
+		String[] pairs = queryString.split("&");
+		StringBuilder out = new StringBuilder(queryString.length());
+		for (int i = 0; i < pairs.length; i++) {
+			if (i > 0) {
+				out.append('&');
+			}
+			String pair = pairs[i];
+			int eq = pair.indexOf('=');
+			if (eq > 0) {
+				String key = pair.substring(0, eq);
+				if (isSensitiveKey(key)) {
+					out.append(key).append("=<redacted>");
+				} else {
+					out.append(pair);
+				}
+			} else {
+				out.append(pair);
+			}
+		}
+		return out.toString();
+	}
+
 	private static boolean isSensitiveKey(String key) {
 		if (key == null) return false;
-		String lower = key.toLowerCase();
+		String lower = key.toLowerCase(Locale.ROOT);
 		return lower.contains("password") || lower.contains("secret") || lower.contains("token")
-				|| lower.contains("authorization") || lower.equals("code") || lower.equals("code_verifier");
+				|| lower.contains("authorization") || lower.contains("bearer")
+				|| lower.contains("api_key") || lower.contains("apikey") || lower.contains("credential")
+				|| lower.equals("code") || lower.equals("code_verifier");
 	}
 
 	private static void redactSensitiveFields(JsonElement element) {
 		if (element == null || element.isJsonNull()) return;
 		if (element.isJsonObject()) {
 			JsonObject obj = element.getAsJsonObject();
-			for (String key : obj.keySet()) {
+			for (String key : new ArrayList<>(obj.keySet())) {
 				if (isSensitiveKey(key)) {
 					obj.addProperty(key, "<redacted>");
 				} else {

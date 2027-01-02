@@ -36,8 +36,8 @@ import org.compiere.util.CLogger;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 
 /**
  * MCP Service Implementation.
@@ -51,73 +51,76 @@ import com.google.gson.JsonParser;
  */
 @Component(service = IMcpService.class, immediate = true)
 public class McpServiceImpl implements IMcpService {
+        private static final ThreadLocal<JsonElement> CURRENT_REQUEST_ID = new ThreadLocal<>();
+
         private final CLogger log = CLogger.getCLogger(McpServiceImpl.class);
         private final Gson gson = new Gson();
         private final RestApiClient restClient = new RestApiClient();
+        private volatile JsonObject cachedToolsResult;
+        private volatile JsonObject cachedResourcesResult;
 
         @Override
         public String processRequest(JsonObject jsonRequest, String authToken) {
                 JsonElement requestIdElement = null;
                 String requestId = null;
                 try {
-                        if (jsonRequest.has("id") && !jsonRequest.get("id").isJsonNull()) {
-                                requestIdElement = jsonRequest.get("id");
-                                requestId = requestIdElement.getAsString();
+                        if (jsonRequest == null) {
+                                return createError(null, -32600, "Invalid Request");
                         }
+                        if (jsonRequest.has("id") && !jsonRequest.get("id").isJsonNull()) {
+                                JsonElement rawId = jsonRequest.get("id");
+                                if (!rawId.isJsonPrimitive()) {
+                                        return createError(null, -32600, "Invalid Request: 'id' must be a string, number, or null");
+                                }
+                                requestIdElement = rawId;
+                                requestId = rawId.getAsString();
+                        }
+                        CURRENT_REQUEST_ID.set(requestIdElement);
 
+                        if (!jsonRequest.has("method") || jsonRequest.get("method").isJsonNull()
+                                        || !jsonRequest.get("method").isJsonPrimitive()) {
+                                return createError(requestId, -32600, "Invalid Request: missing or invalid 'method'");
+                        }
                         String method = jsonRequest.get("method").getAsString();
-                        if (log.isLoggable(Level.INFO))
-                                log.info("MCP Request: " + method);
+                        if (log.isLoggable(Level.FINE))
+                                log.fine("MCP Request: " + method);
                         // No response needed for notification
                         if (method.startsWith("notifications/")) {
                                 return null;
                         }
 
-                        JsonObject params = jsonRequest.has("params") ? jsonRequest.getAsJsonObject("params") : new JsonObject();
+                        JsonObject params;
+                        if (!jsonRequest.has("params") || jsonRequest.get("params").isJsonNull()) {
+                                params = new JsonObject();
+                        } else if (jsonRequest.get("params").isJsonObject()) {
+                                params = jsonRequest.getAsJsonObject("params");
+                        } else {
+                                return createError(requestId, -32602, "Invalid params: expected JSON object");
+                        }
 
-                        String response;
                         switch (method) {
                                 case "initialize":
-                                        response = handleServerDiscover(requestId, McpServlet.LEGACY_MCP_PROTOCOL_VERSION);
-                                        break;
+                                        return handleServerDiscover(requestId, McpServlet.LEGACY_MCP_PROTOCOL_VERSION);
                                 case "server/discover":
-                                        response = handleServerDiscover(requestId, McpServlet.DEFAULT_MCP_PROTOCOL_VERSION);
-                                        break;
+                                        return handleServerDiscover(requestId, McpServlet.DEFAULT_MCP_PROTOCOL_VERSION);
                                 case "tools/list":
-                                        response = handleListTools(requestId);
-                                        break;
+                                        return handleListTools(requestId);
                                 case "tools/call":
-                                        response = handleToolCall(requestId, params, authToken);
-                                        break;
+                                        return handleToolCall(requestId, params, authToken);
                                 case "resources/list":
-                                        response = handleListResources(requestId);
-                                        break;
+                                        return handleListResources(requestId);
                                 case "resources/read":
-                                        response = handleReadResource(requestId, params, authToken);
-                                        break;
+                                        return handleReadResource(requestId, params, authToken);
                                 default:
-                                        response = createError(requestId, -32601, "Method not found: " + method);
-                                        break;
+                                        return createError(requestId, -32601, "Method not found: " + method);
                         }
-                        return normalizeResponseId(response, requestIdElement);
                 } catch (McpExecutorUtils.UnauthorizedApiException e) {
                         throw e;
                 } catch (Exception e) {
                         log.log(Level.SEVERE, "Error processing MCP request: " + e.getLocalizedMessage(), e);
-                        return normalizeResponseId(createError(requestId, -32603, "Internal Error: " + e.getMessage()), requestIdElement);
-                }
-        }
-
-        private String normalizeResponseId(String response, JsonElement requestIdElement) {
-                if (response == null || requestIdElement == null) {
-                        return response;
-                }
-                try {
-                        JsonObject json = JsonParser.parseString(response).getAsJsonObject();
-                        json.add("id", requestIdElement.deepCopy());
-                        return json.toString();
-                } catch (Exception e) {
-                        return response;
+                        return createError(requestId, -32603, "Internal Error");
+                } finally {
+                        CURRENT_REQUEST_ID.remove();
                 }
         }
 
@@ -159,6 +162,15 @@ public class McpServiceImpl implements IMcpService {
         }
 
         private String handleListTools(String id) {
+                JsonObject res = cachedToolsResult;
+                if (res == null) {
+                        res = buildToolsListResult();
+                        cachedToolsResult = res;
+                }
+                return createSuccess(id, res);
+        }
+
+        private JsonObject buildToolsListResult() {
                 JsonArray tools = new JsonArray();
 
                 tools.add(createTool("idempiere_model_search_records",
@@ -786,7 +798,8 @@ public class McpServiceImpl implements IMcpService {
                 res.add("tools", sortedTools);
                 res.addProperty("ttlMs", 3600000L);
                 res.addProperty("cacheScope", "public");
-                return createSuccess(id, res);
+                res.addProperty("resultType", "complete");
+                return res;
         }
 
         private final java.util.Map<String, ToolHandler> toolHandlers = new java.util.HashMap<>();
@@ -1114,8 +1127,19 @@ public class McpServiceImpl implements IMcpService {
         }
 
         private String handleToolCall(String id, JsonObject params, String token) {
+                if (params == null || !params.has("name") || params.get("name").isJsonNull()
+                                || !params.get("name").isJsonPrimitive()) {
+                        return createError(id, -32602, "Invalid params: missing or invalid 'name'");
+                }
                 String name = params.get("name").getAsString();
-                JsonObject args = params.getAsJsonObject("arguments");
+                JsonObject args;
+                if (!params.has("arguments") || params.get("arguments").isJsonNull()) {
+                        args = new JsonObject();
+                } else if (params.get("arguments").isJsonObject()) {
+                        args = params.getAsJsonObject("arguments");
+                } else {
+                        return createError(id, -32602, "Invalid params: 'arguments' must be a JSON object");
+                }
 
                 ToolHandler handler = toolHandlers.get(name);
                 if (handler != null) {
@@ -1126,18 +1150,27 @@ public class McpServiceImpl implements IMcpService {
         }
 
         private String handleListResources(String id) {
-                JsonArray res = new JsonArray();
-                res.add(createRes("idempiere://metadata/models", "List All Models"));
-                res.add(createRes("idempiere://metadata/processes", "List All Processes"));
+                JsonObject r = cachedResourcesResult;
+                if (r == null) {
+                        JsonArray res = new JsonArray();
+                        res.add(createRes("idempiere://metadata/models", "List All Models"));
+                        res.add(createRes("idempiere://metadata/processes", "List All Processes"));
 
-                JsonObject r = new JsonObject();
-                r.add("resources", res);
-                r.addProperty("ttlMs", 3600000L);
-                r.addProperty("cacheScope", "public");
+                        r = new JsonObject();
+                        r.add("resources", res);
+                        r.addProperty("ttlMs", 3600000L);
+                        r.addProperty("cacheScope", "public");
+                        r.addProperty("resultType", "complete");
+                        cachedResourcesResult = r;
+                }
                 return createSuccess(id, r);
         }
 
         private String handleReadResource(String id, JsonObject params, String token) {
+                if (params == null || !params.has("uri") || params.get("uri").isJsonNull()
+                                || !params.get("uri").isJsonPrimitive()) {
+                        return createError(id, -32602, "Invalid params: missing or invalid 'uri'");
+                }
                 String uri = params.get("uri").getAsString();
                 if (uri.equals("idempiere://metadata/models"))
                         return McpResourceExecutor.listModels(id, token, restClient);
@@ -1181,10 +1214,21 @@ public class McpServiceImpl implements IMcpService {
                 return r;
         }
 
+        private static void addResponseId(JsonObject target, String id) {
+                JsonElement rawId = CURRENT_REQUEST_ID.get();
+                if (rawId != null && !rawId.isJsonNull()) {
+                        target.add("id", rawId.deepCopy());
+                } else if (id != null) {
+                        target.addProperty("id", id);
+                } else {
+                        target.add("id", JsonNull.INSTANCE);
+                }
+        }
+
         public static String createSuccess(String id, JsonObject res) {
                 JsonObject o = new JsonObject();
                 o.addProperty("jsonrpc", "2.0");
-                o.addProperty("id", id);
+                addResponseId(o, id);
                 if (res != null && !res.has("resultType")) {
                         res.addProperty("resultType", "complete");
                 }
@@ -1195,7 +1239,7 @@ public class McpServiceImpl implements IMcpService {
         public static String createError(String id, int code, String msg) {
                 JsonObject o = new JsonObject();
                 o.addProperty("jsonrpc", "2.0");
-                o.addProperty("id", id);
+                addResponseId(o, id);
                 JsonObject e = new JsonObject();
                 e.addProperty("code", code);
                 e.addProperty("message", msg);

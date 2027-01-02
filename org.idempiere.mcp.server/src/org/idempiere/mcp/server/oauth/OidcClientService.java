@@ -26,6 +26,7 @@
 package org.idempiere.mcp.server.oauth;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -49,8 +50,10 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 import org.adempiere.util.ServerContext;
@@ -60,6 +63,8 @@ import org.compiere.model.X_SSO_PrincipalConfig;
 import org.compiere.util.CCache;
 import org.compiere.util.CLogger;
 import org.compiere.util.Util;
+import org.idempiere.mcp.server.config.McpConfig;
+import org.idempiere.mcp.server.core.McpExecutorUtils;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -74,12 +79,15 @@ public class OidcClientService {
 
     private static final CLogger log = CLogger.getCLogger(OidcClientService.class);
     private static final long CLOCK_SKEW_SECONDS = 60L;
+    private static final long MAX_OIDC_RESPONSE_BYTES = 1024L * 1024L; // 1 MB
+    private static final long JWKS_FORCE_REFRESH_COOLDOWN_SECONDS = 30L;
     private static final Base64.Decoder BASE64_URL_DEC = Base64.getUrlDecoder();
 
     private static final CCache<String, OidcDiscoveryMetadata> DISCOVERY_CACHE =
             new CCache<>("MCP_OIDC_Discovery_Cache", 20, 60);
     private static final CCache<String, Map<String, JsonObject>> JWKS_CACHE =
             new CCache<>("MCP_OIDC_JWKS_Cache", 20, 60);
+    private static final Map<String, Long> JWKS_LAST_FORCED_REFRESH = new ConcurrentHashMap<>();
 
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
@@ -214,31 +222,32 @@ public class OidcClientService {
         }
 
         reqBuilder.POST(HttpRequest.BodyPublishers.ofString(form.toString()));
-        HttpResponse<String> tokenResp = HTTP_CLIENT.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
-        if (tokenResp.statusCode() < 200 || tokenResp.statusCode() >= 300) {
-            throw new SecurityException("OIDC token endpoint returned HTTP " + tokenResp.statusCode());
-        }
-
-        JsonObject tokenJson = JsonParser.parseString(tokenResp.body()).getAsJsonObject();
+        JsonObject tokenJson = sendAndParseJsonObject(reqBuilder.build(), "OIDC token endpoint");
         String idToken = getString(tokenJson, "id_token");
         String accessToken = getString(tokenJson, "access_token");
 
-        JsonObject claims = null;
-        if (!Util.isEmpty(idToken, true)) {
-            claims = verifyIdToken(idToken, meta, clientId, expectedNonce);
+        if (Util.isEmpty(idToken, true)) {
+            throw new SecurityException("OIDC token response missing required id_token");
         }
+        JsonObject claims = verifyIdToken(idToken, meta, clientId, expectedNonce);
 
-        // Fetch UserInfo if available and needed (or to supplement email/name/locale)
+        // Fetch UserInfo if available to supplement email/name/locale, verifying subject match per OIDC Core 5.3.4
         JsonObject userInfo = null;
         if (!Util.isEmpty(accessToken, true) && !Util.isEmpty(meta.userinfoEndpoint(), true)) {
             userInfo = fetchUserInfo(meta.userinfoEndpoint(), accessToken);
-        }
-
-        if (claims == null && userInfo == null) {
-            throw new SecurityException("OIDC provider returned neither a valid id_token nor userinfo");
+            if (userInfo != null) {
+                String idSub = getString(claims, "sub");
+                String uiSub = getString(userInfo, "sub");
+                if (Util.isEmpty(uiSub, true) || !uiSub.equals(idSub)) {
+                    throw new SecurityException("OIDC userinfo subject does not match id_token subject");
+                }
+            }
         }
 
         boolean useEmail = isUseEmailForLogin();
+        if (useEmail && isEmailExplicitlyUnverified(claims, userInfo)) {
+            throw new SecurityException("OIDC email address is not verified");
+        }
         String userName = extractUserName(claims, userInfo, useEmail);
         if (Util.isEmpty(userName, true)) {
             throw new SecurityException("Unable to determine user identity from OIDC claims");
@@ -260,7 +269,13 @@ public class OidcClientService {
         try {
             return verifyIdTokenWithJwks(idToken, jwks, meta.issuer(), expectedAudience, expectedNonce);
         } catch (KeyNotFoundException e) {
-            // Key rotation: refresh JWKS once and retry
+            // Key rotation: refresh JWKS at most once per cooldown interval and retry
+            long now = Instant.now().getEpochSecond();
+            Long lastRefresh = JWKS_LAST_FORCED_REFRESH.get(meta.jwksUri());
+            if (lastRefresh != null && (now - lastRefresh) < JWKS_FORCE_REFRESH_COOLDOWN_SECONDS) {
+                throw e;
+            }
+            JWKS_LAST_FORCED_REFRESH.put(meta.jwksUri(), now);
             jwks = fetchJwks(meta.jwksUri(), true);
             return verifyIdTokenWithJwks(idToken, jwks, meta.issuer(), expectedAudience, expectedNonce);
         }
@@ -275,13 +290,27 @@ public class OidcClientService {
         if (Util.isEmpty(idToken, true)) {
             throw new SecurityException("Missing id_token");
         }
-        String[] parts = idToken.split("\\.");
-        if (parts.length != 3) {
+        String[] parts = idToken.split("\\.", -1);
+        if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
             throw new SecurityException("Malformed id_token");
         }
 
-        JsonObject header = JsonParser.parseString(
-                new String(BASE64_URL_DEC.decode(parts[0]), StandardCharsets.UTF_8)).getAsJsonObject();
+        JsonObject header;
+        byte[] sigBytes;
+        try {
+            JsonElement headerEl = JsonParser.parseString(
+                    new String(BASE64_URL_DEC.decode(parts[0]), StandardCharsets.UTF_8));
+            if (headerEl == null || !headerEl.isJsonObject()) {
+                throw new SecurityException("Malformed id_token header");
+            }
+            header = headerEl.getAsJsonObject();
+            sigBytes = BASE64_URL_DEC.decode(parts[2]);
+        } catch (SecurityException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new SecurityException("Malformed id_token encoding", e);
+        }
+
         String alg = getString(header, "alg");
         String kid = getString(header, "kid");
 
@@ -294,14 +323,29 @@ public class OidcClientService {
             throw new KeyNotFoundException("Matching JWK not found for kid=" + kid);
         }
 
+        String use = getString(jwk, "use");
+        if (!Util.isEmpty(use, true) && !"sig".equals(use)) {
+            throw new SecurityException("JWK is not authorized for signature verification");
+        }
+
         String signingInput = parts[0] + "." + parts[1];
-        byte[] sigBytes = BASE64_URL_DEC.decode(parts[2]);
         if (!verifyAsymmetricSignature(alg, jwk, signingInput.getBytes(StandardCharsets.UTF_8), sigBytes)) {
             throw new SecurityException("Invalid ID Token signature");
         }
 
-        JsonObject payload = JsonParser.parseString(
-                new String(BASE64_URL_DEC.decode(parts[1]), StandardCharsets.UTF_8)).getAsJsonObject();
+        JsonObject payload;
+        try {
+            JsonElement payloadEl = JsonParser.parseString(
+                    new String(BASE64_URL_DEC.decode(parts[1]), StandardCharsets.UTF_8));
+            if (payloadEl == null || !payloadEl.isJsonObject()) {
+                throw new SecurityException("Malformed id_token payload");
+            }
+            payload = payloadEl.getAsJsonObject();
+        } catch (SecurityException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new SecurityException("Malformed id_token payload", e);
+        }
 
         String iss = getString(payload, "iss");
         if (Util.isEmpty(iss, true) || !iss.equals(expectedIssuer)) {
@@ -312,12 +356,30 @@ public class OidcClientService {
             throw new SecurityException("ID Token audience mismatch");
         }
 
-        if (!payload.has("exp") || payload.get("exp").isJsonNull()) {
+        long now = Instant.now().getEpochSecond();
+        if (!payload.has("exp") || payload.get("exp").isJsonNull() || !payload.get("exp").isJsonPrimitive()) {
             throw new SecurityException("ID Token missing exp claim");
         }
-        long exp = payload.get("exp").getAsLong();
-        if (Instant.now().getEpochSecond() - CLOCK_SKEW_SECONDS >= exp) {
+        long exp;
+        try {
+            exp = payload.get("exp").getAsLong();
+        } catch (Exception e) {
+            throw new SecurityException("Invalid ID Token exp claim", e);
+        }
+        if (now - CLOCK_SKEW_SECONDS >= exp) {
             throw new SecurityException("ID Token has expired");
+        }
+
+        if (payload.has("nbf") && !payload.get("nbf").isJsonNull()) {
+            long nbf;
+            try {
+                nbf = payload.get("nbf").getAsLong();
+            } catch (Exception e) {
+                throw new SecurityException("Invalid ID Token nbf claim", e);
+            }
+            if (now + CLOCK_SKEW_SECONDS < nbf) {
+                throw new SecurityException("ID Token is not yet valid (nbf)");
+            }
         }
 
         if (!Util.isEmpty(expectedNonce, true)) {
@@ -346,22 +408,24 @@ public class OidcClientService {
 
     public static OidcDiscoveryMetadata fetchDiscoveryMetadata(String discoveryUri)
             throws IOException, InterruptedException {
-        OidcDiscoveryMetadata cached = DISCOVERY_CACHE.get(discoveryUri);
+        if (Util.isEmpty(discoveryUri, true)) {
+            throw new IOException("OIDC discovery URI is empty");
+        }
+        String normalizedUri = discoveryUri.trim();
+        validateOidcEndpointUrl(normalizedUri, "discovery_uri");
+
+        OidcDiscoveryMetadata cached = DISCOVERY_CACHE.get(normalizedUri);
         if (cached != null) {
             return cached;
         }
 
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(discoveryUri.trim()))
+                .uri(URI.create(normalizedUri))
                 .timeout(Duration.ofSeconds(15))
                 .header("Accept", "application/json")
                 .GET()
                 .build();
-        HttpResponse<String> resp = HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofString());
-        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IOException("OIDC discovery endpoint returned HTTP " + resp.statusCode());
-        }
-        JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
+        JsonObject json = sendAndParseJsonObject(req, "OIDC discovery endpoint");
         OidcDiscoveryMetadata meta = new OidcDiscoveryMetadata(
                 getString(json, "issuer"),
                 getString(json, "authorization_endpoint"),
@@ -373,8 +437,40 @@ public class OidcClientService {
                 || Util.isEmpty(meta.tokenEndpoint(), true)) {
             throw new IOException("Incomplete OIDC discovery document");
         }
-        DISCOVERY_CACHE.put(discoveryUri, meta);
+        validateOidcEndpointUrl(meta.authorizationEndpoint(), "authorization_endpoint");
+        validateOidcEndpointUrl(meta.tokenEndpoint(), "token_endpoint");
+        if (!Util.isEmpty(meta.jwksUri(), true)) {
+            validateOidcEndpointUrl(meta.jwksUri(), "jwks_uri");
+        }
+        if (!Util.isEmpty(meta.userinfoEndpoint(), true)) {
+            validateOidcEndpointUrl(meta.userinfoEndpoint(), "userinfo_endpoint");
+        }
+        DISCOVERY_CACHE.put(normalizedUri, meta);
         return meta;
+    }
+
+    static void validateOidcEndpointUrl(String urlStr, String fieldName) throws IOException {
+        if (Util.isEmpty(urlStr, true)) {
+            throw new IOException("Missing OIDC " + fieldName);
+        }
+        URI uri;
+        try {
+            uri = URI.create(urlStr.trim());
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Invalid OIDC " + fieldName + " URL", e);
+        }
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+        String host = uri.getHost();
+        if (host == null || host.isBlank() || uri.getUserInfo() != null) {
+            throw new IOException("Invalid OIDC " + fieldName + " host");
+        }
+        if ("https".equals(scheme)) {
+            return;
+        }
+        if ("http".equals(scheme) && ("localhost".equalsIgnoreCase(host) || McpConfig.isLoopbackAddress(host))) {
+            return;
+        }
+        throw new IOException("OIDC " + fieldName + " must use https (or loopback http for development)");
     }
 
     private static Map<String, JsonObject> fetchJwks(String jwksUri, boolean forceRefresh)
@@ -391,14 +487,27 @@ public class OidcClientService {
                 .header("Accept", "application/json")
                 .GET()
                 .build();
-        HttpResponse<String> resp = HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofString());
-        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IOException("OIDC JWKS endpoint returned HTTP " + resp.statusCode());
-        }
-        JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
+        JsonObject json = sendAndParseJsonObject(req, "OIDC JWKS endpoint");
         Map<String, JsonObject> map = parseJwks(json);
         JWKS_CACHE.put(jwksUri, map);
         return map;
+    }
+
+    private static JsonObject sendAndParseJsonObject(HttpRequest req, String label)
+            throws IOException, InterruptedException {
+        HttpResponse<InputStream> resp = HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        try (InputStream in = resp.body()) {
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new IOException(label + " returned HTTP " + resp.statusCode());
+            }
+            byte[] bytes = McpExecutorUtils.readBoundedBytes(in, MAX_OIDC_RESPONSE_BYTES);
+            String body = new String(bytes, StandardCharsets.UTF_8);
+            JsonElement el = JsonParser.parseString(body);
+            if (el == null || !el.isJsonObject()) {
+                throw new IOException(label + " did not return a JSON object");
+            }
+            return el.getAsJsonObject();
+        }
     }
 
     public static Map<String, JsonObject> parseJwks(JsonObject jwksJson) {
@@ -409,6 +518,10 @@ public class OidcClientService {
             for (JsonElement el : keys) {
                 if (el.isJsonObject()) {
                     JsonObject keyObj = el.getAsJsonObject();
+                    String use = getString(keyObj, "use");
+                    if (!Util.isEmpty(use, true) && !"sig".equals(use)) {
+                        continue;
+                    }
                     String kid = getString(keyObj, "kid");
                     map.put(!Util.isEmpty(kid, true) ? kid : ("__idx_" + idx), keyObj);
                     idx++;
@@ -427,13 +540,7 @@ public class OidcClientService {
                     .header("Authorization", "Bearer " + accessToken)
                     .GET()
                     .build();
-            HttpResponse<String> resp = HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofString());
-            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                JsonElement el = JsonParser.parseString(resp.body());
-                if (el.isJsonObject()) {
-                    return el.getAsJsonObject();
-                }
-            }
+            return sendAndParseJsonObject(req, "OIDC userinfo endpoint");
         } catch (Exception e) {
             log.log(Level.WARNING, "Failed to fetch OIDC userinfo", e);
         }
@@ -475,17 +582,17 @@ public class OidcClientService {
                     jcaAlg = "SHA512withRSA";
                     break;
                 case "ES256":
-                    if (!"EC".equals(kty)) return false;
+                    if (!"EC".equals(kty) || !matchesEcCurve(jwk, "P-256")) return false;
                     publicKey = buildEcPublicKey(jwk, "secp256r1");
                     jcaAlg = "SHA256withECDSAinP1363Format";
                     break;
                 case "ES384":
-                    if (!"EC".equals(kty)) return false;
+                    if (!"EC".equals(kty) || !matchesEcCurve(jwk, "P-384")) return false;
                     publicKey = buildEcPublicKey(jwk, "secp384r1");
                     jcaAlg = "SHA384withECDSAinP1363Format";
                     break;
                 case "ES512":
-                    if (!"EC".equals(kty)) return false;
+                    if (!"EC".equals(kty) || !matchesEcCurve(jwk, "P-521")) return false;
                     publicKey = buildEcPublicKey(jwk, "secp521r1");
                     jcaAlg = "SHA512withECDSAinP1363Format";
                     break;
@@ -502,15 +609,30 @@ public class OidcClientService {
         }
     }
 
+    private static boolean matchesEcCurve(JsonObject jwk, String expectedCrv) {
+        String crv = getString(jwk, "crv");
+        return Util.isEmpty(crv, true) || expectedCrv.equals(crv);
+    }
+
     private static PublicKey buildRsaPublicKey(JsonObject jwk) throws GeneralSecurityException {
-        BigInteger n = new BigInteger(1, BASE64_URL_DEC.decode(getString(jwk, "n")));
-        BigInteger e = new BigInteger(1, BASE64_URL_DEC.decode(getString(jwk, "e")));
+        String nStr = getString(jwk, "n");
+        String eStr = getString(jwk, "e");
+        if (Util.isEmpty(nStr, true) || Util.isEmpty(eStr, true)) {
+            throw new IllegalArgumentException("RSA JWK missing n or e");
+        }
+        BigInteger n = new BigInteger(1, BASE64_URL_DEC.decode(nStr));
+        BigInteger e = new BigInteger(1, BASE64_URL_DEC.decode(eStr));
         return KeyFactory.getInstance("RSA").generatePublic(new RSAPublicKeySpec(n, e));
     }
 
     private static PublicKey buildEcPublicKey(JsonObject jwk, String curveName) throws GeneralSecurityException {
-        BigInteger x = new BigInteger(1, BASE64_URL_DEC.decode(getString(jwk, "x")));
-        BigInteger y = new BigInteger(1, BASE64_URL_DEC.decode(getString(jwk, "y")));
+        String xStr = getString(jwk, "x");
+        String yStr = getString(jwk, "y");
+        if (Util.isEmpty(xStr, true) || Util.isEmpty(yStr, true)) {
+            throw new IllegalArgumentException("EC JWK missing x or y");
+        }
+        BigInteger x = new BigInteger(1, BASE64_URL_DEC.decode(xStr));
+        BigInteger y = new BigInteger(1, BASE64_URL_DEC.decode(yStr));
         AlgorithmParameters params = AlgorithmParameters.getInstance("EC");
         params.init(new ECGenParameterSpec(curveName));
         ECParameterSpec ecSpec = params.getParameterSpec(ECParameterSpec.class);
@@ -526,13 +648,47 @@ public class OidcClientService {
             return expectedAudience.equals(aud.getAsString());
         }
         if (aud.isJsonArray()) {
-            for (JsonElement el : aud.getAsJsonArray()) {
+            JsonArray arr = aud.getAsJsonArray();
+            boolean found = false;
+            for (JsonElement el : arr) {
                 if (el.isJsonPrimitive() && expectedAudience.equals(el.getAsString())) {
-                    return true;
+                    found = true;
+                    break;
                 }
             }
+            if (!found) {
+                return false;
+            }
+            // OIDC Core 1.0 Section 3.1.3.7: if multiple audiences, azp must be present and match client_id
+            if (arr.size() > 1) {
+                String azp = getString(payload, "azp");
+                return expectedAudience.equals(azp);
+            }
+            return true;
         }
         return false;
+    }
+
+    private static boolean isEmailExplicitlyUnverified(JsonObject claims, JsonObject userInfo) {
+        Boolean uiVerified = getBoolean(userInfo, "email_verified");
+        if (Boolean.FALSE.equals(uiVerified)) {
+            return true;
+        }
+        Boolean idVerified = getBoolean(claims, "email_verified");
+        return Boolean.FALSE.equals(idVerified) && !Boolean.TRUE.equals(uiVerified);
+    }
+
+    private static Boolean getBoolean(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull() || !obj.get(key).isJsonPrimitive()) {
+            return null;
+        }
+        if (obj.get(key).getAsJsonPrimitive().isBoolean()) {
+            return obj.get(key).getAsBoolean();
+        }
+        String val = obj.get(key).getAsString();
+        if ("true".equalsIgnoreCase(val)) return Boolean.TRUE;
+        if ("false".equalsIgnoreCase(val)) return Boolean.FALSE;
+        return null;
     }
 
     private static String extractUserName(JsonObject claims, JsonObject userInfo, boolean useEmail) {
@@ -556,11 +712,20 @@ public class OidcClientService {
         }
     }
 
-    private static String sanitizeIconSrc(String src) {
+    static String sanitizeIconSrc(String src) {
         if (Util.isEmpty(src, true)) {
             return null;
         }
         String trimmed = src.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x1F || c == 0x7F) {
+                return null;
+            }
+        }
+        if (trimmed.startsWith("//")) {
+            return null;
+        }
         if (trimmed.startsWith("data:image/") || trimmed.startsWith("data:image;")
                 || trimmed.startsWith("https://") || trimmed.startsWith("/")) {
             return trimmed;

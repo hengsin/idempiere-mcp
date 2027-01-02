@@ -25,9 +25,6 @@
 **********************************************************************/
 package org.idempiere.mcp.server.core;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-
 import org.idempiere.mcp.server.client.RestApiClient;
 
 import com.google.gson.JsonArray;
@@ -38,9 +35,9 @@ public class McpViewExecutor {
 
     public static String list_views(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "List Views", () -> {
-            String filter = args.has("filter") ? args.get("filter").getAsString() : "";
+            String filter = McpExecutorUtils.getOptionalString(args, "filter");
             String path = "/views"
-                    + (!filter.isEmpty() ? "?$filter=" + URLEncoder.encode(filter, StandardCharsets.UTF_8) : "");
+                    + (!filter.isEmpty() ? "?$filter=" + McpExecutorUtils.encodeQueryValue(filter) : "");
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -48,8 +45,9 @@ public class McpViewExecutor {
 
     public static String get_view_yaml(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get View YAML", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/yaml";
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String path = "/views/" + viewName + "/yaml";
             String yaml = client.getYaml(path, token);
             JsonObject item = new JsonObject();
             // Use EmbeddedResource for YAML content since TextContent doesn't support mimeType
@@ -69,21 +67,22 @@ public class McpViewExecutor {
 
     public static String search_view_records(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Search View Records", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String filter = args.has("filter") ? args.get("filter").getAsString() : "";
-            String sortColumn = args.has("sort_column") ? args.get("sort_column").getAsString() : "";
-            int limit = args.has("limit") ? args.get("limit").getAsInt() : 10;
-            int offset = args.has("offset") ? args.get("offset").getAsInt() : 0;
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String filter = McpExecutorUtils.getOptionalString(args, "filter");
+            String sortColumn = McpExecutorUtils.getOptionalString(args, "sort_column");
+            int limit = McpExecutorUtils.getOptionalInt(args, "limit", 10);
+            int offset = McpExecutorUtils.getOptionalInt(args, "offset", 0);
 
-            StringBuilder sb = new StringBuilder("/views/").append(URLEncoder.encode(viewName, StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder("/views/").append(viewName);
             sb.append("?$top=").append(limit);
             sb.append("&$skip=").append(offset);
 
             if (!filter.isEmpty()) {
-                sb.append("&$filter=").append(URLEncoder.encode(filter, StandardCharsets.UTF_8));
+                sb.append("&$filter=").append(McpExecutorUtils.encodeQueryValue(filter));
             }
             if (!sortColumn.isEmpty()) {
-                sb.append("&$orderby=").append(URLEncoder.encode(sortColumn, StandardCharsets.UTF_8));
+                sb.append("&$orderby=").append(McpExecutorUtils.encodeQueryValue(sortColumn));
             }
 
             JsonElement response = client.get(sb.toString(), token);
@@ -93,9 +92,10 @@ public class McpViewExecutor {
 
     public static String create_view_record(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Create View Record", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            JsonObject data = args.get("data").getAsJsonObject();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8);
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            JsonObject data = McpExecutorUtils.getRequiredJsonObject(args, "data");
+            String path = "/views/" + viewName;
             JsonElement response = client.post(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -103,9 +103,10 @@ public class McpViewExecutor {
 
     public static String get_view_record(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get View Record", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId;
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/views/" + viewName + "/" + recordId;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -113,10 +114,11 @@ public class McpViewExecutor {
 
     public static String update_view_record(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Update View Record", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            JsonObject data = args.get("data").getAsJsonObject();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId;
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            JsonObject data = McpExecutorUtils.getRequiredJsonObject(args, "data");
+            String path = "/views/" + viewName + "/" + recordId;
             JsonElement response = client.put(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -124,9 +126,10 @@ public class McpViewExecutor {
 
     public static String delete_view_record(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Delete View Record", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId;
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/views/" + viewName + "/" + recordId;
             JsonElement response = client.delete(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -134,11 +137,11 @@ public class McpViewExecutor {
 
     public static String get_view_record_property(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get View Record Property", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String columnName = args.get("columnName").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId + "/"
-                    + URLEncoder.encode(columnName, StandardCharsets.UTF_8);
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String columnName = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "columnName"), "columnName");
+            String path = "/views/" + viewName + "/" + recordId + "/" + columnName;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -146,10 +149,10 @@ public class McpViewExecutor {
 
     public static String get_view_record_attachments(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get View Record Attachments", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId
-                    + "/attachments";
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/views/" + viewName + "/" + recordId + "/attachments";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -157,11 +160,11 @@ public class McpViewExecutor {
 
     public static String add_view_record_attachment(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Add View Record Attachment", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            JsonObject data = args.get("data").getAsJsonObject();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId
-                    + "/attachments";
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            JsonObject data = McpExecutorUtils.getRequiredJsonObject(args, "data");
+            String path = "/views/" + viewName + "/" + recordId + "/attachments";
             JsonElement response = client.post(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -170,10 +173,10 @@ public class McpViewExecutor {
     public static String delete_view_record_attachments(String id, JsonObject args, String token,
             RestApiClient client) {
         return McpExecutorUtils.execute(id, "Delete View Record Attachments", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId
-                    + "/attachments";
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/views/" + viewName + "/" + recordId + "/attachments";
             JsonElement response = client.delete(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -182,10 +185,10 @@ public class McpViewExecutor {
     public static String get_view_record_attachments_zip(String id, JsonObject args, String token,
             RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get View Record Attachments ZIP", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId
-                    + "/attachments/zip";
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/views/" + viewName + "/" + recordId + "/attachments/zip";
             byte[] response = client.getBinary(path, token, "application/zip");
             return McpExecutorUtils.wrapBinaryContent(id, response, "application/zip");
         });
@@ -194,21 +197,23 @@ public class McpViewExecutor {
     public static String get_view_record_attachment_by_name(String id, JsonObject args, String token,
             RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get View Record Attachment By Name", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String fileName = args.get("fileName").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId
-                    + "/attachments/" + URLEncoder.encode(fileName, StandardCharsets.UTF_8);
-            byte[] response = client.getBinary(path, token, "application/octet-stream");
-            return McpExecutorUtils.wrapBinaryContent(id, response, "application/octet-stream");
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String fileName = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "fileName"), "fileName");
+            String path = "/views/" + viewName + "/" + recordId + "/attachments/" + fileName;
+            RestApiClient.BinaryResponse response = client.getBinaryWithContentType(path, token, "application/octet-stream");
+            String mimeType = response.contentType() != null ? response.contentType() : "application/octet-stream";
+            return McpExecutorUtils.wrapBinaryContent(id, response.data(), mimeType);
         });
     }
 
     public static String print_view_record(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Print View Record", () -> {
-            String viewName = McpExecutorUtils.slugify(args.get("viewName").getAsString());
-            String recordId = args.get("id").getAsString();
-            String path = "/views/" + URLEncoder.encode(viewName, StandardCharsets.UTF_8) + "/" + recordId + "/print";
+            String viewName = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "viewName")), "viewName");
+            String recordId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/views/" + viewName + "/" + recordId + "/print";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });

@@ -25,8 +25,6 @@
 **********************************************************************/
 package org.idempiere.mcp.server.core;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
@@ -42,8 +40,8 @@ public class McpMiscExecutor {
 
     public static String get_reference(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Get Reference", () -> {
-            String refId = args.get("id").getAsString();
-            String path = "/reference/" + URLEncoder.encode(refId, StandardCharsets.UTF_8);
+            String refId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/reference/" + refId;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
         });
@@ -53,17 +51,17 @@ public class McpMiscExecutor {
 
     public static String list_caches(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "List Caches", () -> {
-            String tableName = args.has("table_name") ? args.get("table_name").getAsString() : "";
-            String name = args.has("name") ? args.get("name").getAsString() : "";
+            String tableName = McpExecutorUtils.getOptionalString(args, "table_name");
+            String name = McpExecutorUtils.getOptionalString(args, "name");
 
             StringBuilder sb = new StringBuilder("/caches");
             boolean first = true;
             if (!tableName.isEmpty()) {
-                sb.append("?table_name=").append(URLEncoder.encode(tableName, StandardCharsets.UTF_8));
+                sb.append("?table_name=").append(McpExecutorUtils.encodeQueryValue(tableName));
                 first = false;
             }
             if (!name.isEmpty()) {
-                sb.append(first ? "?" : "&").append("name=").append(URLEncoder.encode(name, StandardCharsets.UTF_8));
+                sb.append(first ? "?" : "&").append("name=").append(McpExecutorUtils.encodeQueryValue(name));
             }
 
             JsonElement response = client.get(sb.toString(), token);
@@ -74,8 +72,8 @@ public class McpMiscExecutor {
     public static String reset_cache(String id, JsonObject args, String token, RestApiClient client) {
         return McpExecutorUtils.execute(id, "Reset Cache", () -> {
             String path = "/caches";
-            if (args != null && args.has("record_id")) {
-                int recordId = args.get("record_id").getAsInt();
+            if (args != null && args.has("record_id") && !args.get("record_id").isJsonNull()) {
+                int recordId = McpExecutorUtils.getRequiredInt(args, "record_id");
                 path += "?record_id=" + recordId;
             }
             JsonElement response = client.delete(path, token);
@@ -93,75 +91,63 @@ public class McpMiscExecutor {
     }
 
     public static String get_node(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String nodeId = args.get("id").getAsString();
-            String path = "/nodes/" + URLEncoder.encode(nodeId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Get Node", () -> {
+            String nodeId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/nodes/" + nodeId;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Node Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_node_logs(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String nodeId = args.get("id").getAsString();
-            String path = "/nodes/" + URLEncoder.encode(nodeId, StandardCharsets.UTF_8) + "/logs";
+        return McpExecutorUtils.execute(id, "Get Node Logs", () -> {
+            String nodeId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/nodes/" + nodeId + "/logs";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Node Logs Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String delete_node_logs(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String nodeId = args.get("id").getAsString();
-            String path = "/nodes/" + URLEncoder.encode(nodeId, StandardCharsets.UTF_8) + "/logs";
+        return McpExecutorUtils.execute(id, "Delete Node Logs", () -> {
+            String nodeId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/nodes/" + nodeId + "/logs";
             JsonElement response = client.delete(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Delete Node Logs Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_node_log_file(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String nodeId = args.get("id").getAsString();
-            String fileName = args.get("fileName").getAsString();
-            String path = "/nodes/" + URLEncoder.encode(nodeId, StandardCharsets.UTF_8) + "/logs/"
-                    + URLEncoder.encode(fileName, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Get Node Log File", () -> {
+            String nodeId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String fileName = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "fileName"), "fileName");
+            String path = "/nodes/" + nodeId + "/logs/" + fileName;
 
-            // Check if user wants base64 json or raw binary, defaulting to binary stream
-            // for now as per other file tools
-            byte[] response = client.getBinary(path, token, "application/octet-stream");
-            return McpExecutorUtils.wrapBinaryContent(id, response, "application/octet-stream");
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Node Log File Error: " + e.getMessage());
-        }
+            RestApiClient.BinaryResponse response = client.getBinaryWithContentType(path, token, "application/octet-stream");
+            String mimeType = response.contentType() != null ? response.contentType() : "application/octet-stream";
+            return McpExecutorUtils.wrapBinaryContent(id, response.data(), mimeType);
+        });
     }
 
     public static String rotate_node_log(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String nodeId = args.get("id").getAsString();
-            String path = "/nodes/" + URLEncoder.encode(nodeId, StandardCharsets.UTF_8) + "/logs/rotate";
+        return McpExecutorUtils.execute(id, "Rotate Node Log", () -> {
+            String nodeId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/nodes/" + nodeId + "/logs/rotate";
             JsonElement response = client.post(path, new JsonObject(), token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Rotate Node Log Error: " + e.getMessage());
-        }
+        });
     }
 
     // --- Status Lines ---
 
     public static String list_status_lines(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String filter = args.has("filter") ? args.get("filter").getAsString() : "";
-            boolean withMessages = args.has("with_messages") && args.get("with_messages").getAsBoolean();
+        return McpExecutorUtils.execute(id, "List Status Lines", () -> {
+            String filter = McpExecutorUtils.getOptionalString(args, "filter");
+            boolean withMessages = McpExecutorUtils.getOptionalBoolean(args, "with_messages", false);
             StringBuilder sb = new StringBuilder("/statuslines");
             boolean first = true;
             if (!filter.isEmpty()) {
-                sb.append("?$filter=").append(URLEncoder.encode(filter, StandardCharsets.UTF_8));
+                sb.append("?$filter=").append(McpExecutorUtils.encodeQueryValue(filter));
                 first = false;
             }
             if (withMessages) {
@@ -169,125 +155,110 @@ public class McpMiscExecutor {
             }
             JsonElement response = client.get(sb.toString(), token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "List Status Lines Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_status_line(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String statusLineId = args.get("id").getAsString();
-            String path = "/statuslines/" + URLEncoder.encode(statusLineId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Get Status Line", () -> {
+            String statusLineId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/statuslines/" + statusLineId;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Status Line Error: " + e.getMessage());
-        }
+        });
     }
 
     // --- Charts ---
 
     public static String get_charts_data(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String filter = args.has("filter") ? args.get("filter").getAsString() : "";
+        return McpExecutorUtils.execute(id, "Get Charts Data", () -> {
+            String filter = McpExecutorUtils.getOptionalString(args, "filter");
             String path = "/charts/data"
-                    + (!filter.isEmpty() ? "?$filter=" + URLEncoder.encode(filter, StandardCharsets.UTF_8) : "");
+                    + (!filter.isEmpty() ? "?$filter=" + McpExecutorUtils.encodeQueryValue(filter) : "");
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Charts Data Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_chart(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String chartId = args.get("id").getAsString();
-            StringBuilder sb = new StringBuilder("/charts/").append(URLEncoder.encode(chartId, StandardCharsets.UTF_8));
+        return McpExecutorUtils.execute(id, "Get Chart", () -> {
+            String chartId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            StringBuilder sb = new StringBuilder("/charts/").append(chartId);
 
             boolean first = true;
-            if (args.has("width")) {
-                sb.append("?width=").append(args.get("width").getAsInt());
+            if (args != null && args.has("width") && !args.get("width").isJsonNull()) {
+                sb.append("?width=").append(McpExecutorUtils.getRequiredInt(args, "width"));
                 first = false;
             }
-            if (args.has("height")) {
-                sb.append(first ? "?" : "&").append("height=").append(args.get("height").getAsInt());
+            if (args != null && args.has("height") && !args.get("height").isJsonNull()) {
+                sb.append(first ? "?" : "&").append("height=").append(McpExecutorUtils.getRequiredInt(args, "height"));
                 first = false;
             }
-            if (args.has("json") && !args.get("json").getAsString().isEmpty()) {
-                sb.append(first ? "?" : "&").append("json=")
-                        .append(URLEncoder.encode(args.get("json").getAsString(), StandardCharsets.UTF_8));
+            String jsonParam = McpExecutorUtils.getOptionalString(args, "json");
+            if (!jsonParam.isEmpty()) {
+                sb.append(first ? "?" : "&").append("json=").append(McpExecutorUtils.encodeQueryValue(jsonParam));
             }
 
             // Check if asking for JSON or Image
-            if (args.has("json") && !args.get("json").getAsString().isEmpty()) {
+            if (!jsonParam.isEmpty()) {
                 JsonElement response = client.get(sb.toString(), token);
                 return McpExecutorUtils.wrapJsonContent(id, response);
             } else {
-                byte[] response = client.getBinary(sb.toString(), token, "*/*");
-                return McpExecutorUtils.wrapBinaryContent(id, response, "*/*");
+                RestApiClient.BinaryResponse response = client.getBinaryWithContentType(sb.toString(), token, "*/*");
+                String mimeType = response.contentType() != null ? response.contentType() : "image/png";
+                return McpExecutorUtils.wrapBinaryContent(id, response.data(), mimeType);
             }
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Chart Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_chart_data(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String chartId = args.get("id").getAsString();
-            String path = "/charts/" + URLEncoder.encode(chartId, StandardCharsets.UTF_8) + "/data";
+        return McpExecutorUtils.execute(id, "Get Chart Data", () -> {
+            String chartId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/charts/" + chartId + "/data";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Chart Data Error: " + e.getMessage());
-        }
+        });
     }
 
     // --- MenuTree ---
 
     public static String get_menu_tree(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String menuId = args.get("id").getAsString();
-            String path = "/menutree/" + URLEncoder.encode(menuId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Get Menu Tree", () -> {
+            String menuId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "id"), "id");
+            String path = "/menutree/" + menuId;
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Menu Tree Error: " + e.getMessage());
-        }
+        });
     }
 
     // --- Uploads ---
 
     public static String initiate_upload(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            JsonObject data = args.get("data").getAsJsonObject();
+        return McpExecutorUtils.execute(id, "Initiate Upload", () -> {
+            JsonObject data = McpExecutorUtils.getRequiredJsonObject(args, "data");
             JsonElement response = client.post("/uploads", data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Initiate Upload Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String list_pending_uploads(String id, JsonObject args, String token, RestApiClient client) {
-        try {
+        return McpExecutorUtils.execute(id, "List Pending Uploads", () -> {
             JsonElement response = client.get("/uploads", token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "List Pending Uploads Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String upload_chunk(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String uploadId = args.get("uploadId").getAsString();
-            int chunkOrder = args.get("chunkOrder").getAsInt();
-            long totalChunks = args.get("totalChunks").getAsLong();
-            String data = args.get("data").getAsString();
+        return McpExecutorUtils.execute(id, "Upload Chunk", () -> {
+            String uploadId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "uploadId"), "uploadId");
+            int chunkOrder = McpExecutorUtils.getRequiredInt(args, "chunkOrder");
+            long totalChunks = McpExecutorUtils.getRequiredLong(args, "totalChunks");
+            String data = McpExecutorUtils.getRequiredString(args, "data");
             byte[] dataBytes = McpExecutorUtils.resolveBinaryData(data);
 
             // Calculate SHA-256
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(dataBytes);
-            StringBuilder hexString = new StringBuilder();
+            StringBuilder hexString = new StringBuilder(hash.length * 2);
             for (byte b : hash) {
                 String hex = Integer.toHexString(0xff & b);
                 if (hex.length() == 1)
@@ -296,7 +267,7 @@ public class McpMiscExecutor {
             }
             String sha256 = hexString.toString();
 
-            String path = "/uploads/" + URLEncoder.encode(uploadId, StandardCharsets.UTF_8) + "/chunks/" + chunkOrder;
+            String path = "/uploads/" + uploadId + "/chunks/" + chunkOrder;
 
             Map<String, String> headers = new HashMap<>();
             headers.put("X-Total-Chunks", String.valueOf(totalChunks));
@@ -305,79 +276,68 @@ public class McpMiscExecutor {
 
             JsonElement response = client.putBinary(path, dataBytes, token, headers);
             return McpExecutorUtils.wrapJsonContent(id, response);
-
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Upload Chunk Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_upload_status(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String uploadId = args.get("uploadId").getAsString();
-            String path = "/uploads/" + URLEncoder.encode(uploadId, StandardCharsets.UTF_8);
-            if (args.has("expiresInSeconds")) {
-                path += "?expiresInSeconds=" + args.get("expiresInSeconds").getAsInt();
+        return McpExecutorUtils.execute(id, "Get Upload Status", () -> {
+            String uploadId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "uploadId"), "uploadId");
+            String path = "/uploads/" + uploadId;
+            if (args != null && args.has("expiresInSeconds") && !args.get("expiresInSeconds").isJsonNull()) {
+                path += "?expiresInSeconds=" + McpExecutorUtils.getRequiredInt(args, "expiresInSeconds");
             }
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Upload Status Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String cancel_upload(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String uploadId = args.get("uploadId").getAsString();
-            String path = "/uploads/" + URLEncoder.encode(uploadId, StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Cancel Upload", () -> {
+            String uploadId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "uploadId"), "uploadId");
+            String path = "/uploads/" + uploadId;
             JsonElement response = client.delete(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Cancel Upload Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_uploaded_file(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String uploadId = args.get("uploadId").getAsString();
-            String path = "/uploads/" + URLEncoder.encode(uploadId, StandardCharsets.UTF_8) + "/file";
-            if (args.has("json") && !args.get("json").getAsString().isEmpty()) {
-                path += "?json=" + URLEncoder.encode(args.get("json").getAsString(), StandardCharsets.UTF_8);
+        return McpExecutorUtils.execute(id, "Get Uploaded File", () -> {
+            String uploadId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "uploadId"), "uploadId");
+            String path = "/uploads/" + uploadId + "/file";
+            String jsonParam = McpExecutorUtils.getOptionalString(args, "json");
+            if (!jsonParam.isEmpty()) {
+                path += "?json=" + McpExecutorUtils.encodeQueryValue(jsonParam);
                 JsonElement response = client.get(path, token);
                 return McpExecutorUtils.wrapJsonContent(id, response);
             } else {
-                byte[] response = client.getBinary(path, token, "application/octet-stream");
-                return McpExecutorUtils.wrapBinaryContent(id, response, "application/octet-stream");
+                RestApiClient.BinaryResponse response = client.getBinaryWithContentType(path, token, "application/octet-stream");
+                String mimeType = response.contentType() != null ? response.contentType() : "application/octet-stream";
+                return McpExecutorUtils.wrapBinaryContent(id, response.data(), mimeType);
             }
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Uploaded File Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String copy_uploaded_file(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String uploadId = args.get("uploadId").getAsString();
-            JsonObject data = args.get("data").getAsJsonObject();
-            String path = "/uploads/" + URLEncoder.encode(uploadId, StandardCharsets.UTF_8) + "/copy";
+        return McpExecutorUtils.execute(id, "Copy Uploaded File", () -> {
+            String uploadId = McpExecutorUtils.encodePathSegment(McpExecutorUtils.getRequiredString(args, "uploadId"), "uploadId");
+            JsonObject data = McpExecutorUtils.getRequiredJsonObject(args, "data");
+            String path = "/uploads/" + uploadId + "/copy";
             JsonElement response = client.post(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Copy Uploaded File Error: " + e.getMessage());
-        }
+        });
     }
 
     // --- Batch ---
 
     public static String execute_batch(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            JsonObject data = args.get("data").getAsJsonObject();
+        return McpExecutorUtils.execute(id, "Execute Batch", () -> {
+            JsonObject data = McpExecutorUtils.getRequiredJsonObject(args, "data");
             String path = "/batch";
-            if (args.has("transaction")) {
-                path += "?transaction=" + args.get("transaction").getAsBoolean();
+            if (args != null && args.has("transaction") && !args.get("transaction").isJsonNull()) {
+                path += "?transaction=" + McpExecutorUtils.getOptionalBoolean(args, "transaction", true);
             }
             JsonElement response = client.post(path, data, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Execute Batch Error: " + e.getMessage());
-        }
+        });
     }
 }

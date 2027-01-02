@@ -35,6 +35,7 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.adempiere.base.Service;
 import org.idempiere.distributed.ICacheService;
@@ -52,6 +53,8 @@ public class OAuthStateStore {
     private static final String FLOW_MAP_NAME = "org.idempiere.mcp.oauth.flows";
     private static final String OIDC_STATE_MAP_NAME = "org.idempiere.mcp.oauth.oidcStates";
     private static final String AUTH_CODE_MAP_NAME = "org.idempiere.mcp.oauth.authCodes";
+    private static final int MAX_RATE_BUCKETS = 10000;
+    private static final long RATE_SWEEP_INTERVAL_SECONDS = 10L;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final Base64.Encoder BASE64_URL_ENC = Base64.getUrlEncoder().withoutPadding();
@@ -62,6 +65,7 @@ public class OAuthStateStore {
     private static final Map<String, String> FALLBACK_AUTH_CODES = new ConcurrentHashMap<>();
     private static final Map<String, RateBucket> RATE_BUCKETS = new ConcurrentHashMap<>();
     private static final AtomicInteger WRITE_COUNTER = new AtomicInteger(0);
+    private static final AtomicLong LAST_RATE_SWEEP_EPOCH_SEC = new AtomicLong(0L);
 
     public static final class PendingAuthFlow implements Serializable {
         private static final long serialVersionUID = 1L;
@@ -125,11 +129,11 @@ public class OAuthStateStore {
     }
 
     private static final class RateBucket {
-        final long windowStartEpochSec;
+        final long expiresAtEpochSec;
         final AtomicInteger count = new AtomicInteger(0);
 
-        RateBucket(long windowStartEpochSec) {
-            this.windowStartEpochSec = windowStartEpochSec;
+        RateBucket(long expiresAtEpochSec) {
+            this.expiresAtEpochSec = expiresAtEpochSec;
         }
     }
 
@@ -223,6 +227,31 @@ public class OAuthStateStore {
         return flow;
     }
 
+    /**
+     * Look up a pending flow by its OIDC state without consuming the state entry.
+     */
+    public static PendingAuthFlow peekOidcState(String oidcState) {
+        if (oidcState == null || oidcState.isBlank()) {
+            return null;
+        }
+        String flowId = oidcStateMap().get(oidcState);
+        if (flowId == null) {
+            return null;
+        }
+        PendingAuthFlow flow = getFlow(flowId);
+        if (flow == null) {
+            oidcStateMap().remove(oidcState);
+            return null;
+        }
+        return flow;
+    }
+
+    public static void removeOidcState(String oidcState) {
+        if (oidcState != null && !oidcState.isBlank()) {
+            oidcStateMap().remove(oidcState);
+        }
+    }
+
     public static PendingAuthFlow consumeOidcState(String oidcState) {
         if (oidcState == null || oidcState.isBlank()) {
             return null;
@@ -231,7 +260,11 @@ public class OAuthStateStore {
         if (flowId == null) {
             return null;
         }
-        return getFlow(flowId);
+        PendingAuthFlow flow = getFlow(flowId);
+        if (flow != null) {
+            flow.oidcState = null;
+        }
+        return flow;
     }
 
     public static void removeFlow(PendingAuthFlow flow) {
@@ -278,19 +311,27 @@ public class OAuthStateStore {
     }
 
     /**
-     * Simple per-key fixed-window rate limiter to protect DCR, login, and token endpoints.
+     * Per-key fixed-window rate limiter with per-bucket expiration and bounded memory footprint.
      */
     public static boolean allowRequest(String bucketKey, int maxRequestsPerWindow, int windowSeconds) {
         long now = Instant.now().getEpochSecond();
+        if (RATE_BUCKETS.size() > MAX_RATE_BUCKETS) {
+            long lastSweep = LAST_RATE_SWEEP_EPOCH_SEC.get();
+            if (now - lastSweep >= RATE_SWEEP_INTERVAL_SECONDS
+                    && LAST_RATE_SWEEP_EPOCH_SEC.compareAndSet(lastSweep, now)) {
+                RATE_BUCKETS.entrySet().removeIf(e -> now >= e.getValue().expiresAtEpochSec);
+            }
+            // If still over cap after sweeping expired buckets, reject unknown keys to bound memory
+            if (RATE_BUCKETS.size() > MAX_RATE_BUCKETS && !RATE_BUCKETS.containsKey(bucketKey)) {
+                return false;
+            }
+        }
         RateBucket bucket = RATE_BUCKETS.compute(bucketKey, (k, existing) -> {
-            if (existing == null || (now - existing.windowStartEpochSec) >= windowSeconds) {
-                return new RateBucket(now);
+            if (existing == null || now >= existing.expiresAtEpochSec) {
+                return new RateBucket(now + windowSeconds);
             }
             return existing;
         });
-        if (RATE_BUCKETS.size() > 10000) {
-            RATE_BUCKETS.entrySet().removeIf(e -> (now - e.getValue().windowStartEpochSec) >= windowSeconds);
-        }
         return bucket.count.incrementAndGet() <= maxRequestsPerWindow;
     }
 
@@ -307,6 +348,9 @@ public class OAuthStateStore {
                 return true;
             }
         });
+        Map<String, String> oidcStates = oidcStateMap();
+        oidcStates.entrySet().removeIf(e -> e.getValue() == null || !flows.containsKey(e.getValue()));
+
         Map<String, String> codes = authCodeMap();
         codes.entrySet().removeIf(e -> {
             try {

@@ -61,11 +61,14 @@ public class OAuthClientRegistry {
     private static final String DOMAIN_SEPARATOR = "idempiere-mcp-dcr-v1:";
     private static final String HMAC_SHA256 = "HmacSHA256";
     private static final int MAX_CLIENT_NAME_LENGTH = 128;
+    private static final int MAX_CLIENT_ID_LENGTH = 8192;
     private static final int MAX_REDIRECT_URIS = 10;
     private static final int MAX_REDIRECT_URI_LENGTH = 512;
     private static final Pattern SCHEME_PATTERN = Pattern.compile("^[a-z][a-z0-9+.-]{1,63}$");
+    private static final Pattern CONTROL_CHARS = Pattern.compile("[\\u0000-\\u001F\\u007F]");
     private static final Set<String> BLOCKED_SCHEMES = Set.of(
-            "javascript", "data", "vbscript", "file", "blob", "about", "mailto", "tel", "ftp", "jar");
+            "javascript", "data", "vbscript", "file", "blob", "about", "mailto", "tel", "ftp", "jar",
+            "view-source", "filesystem", "smb", "ldap", "ldaps");
     private static final Base64.Encoder BASE64_URL_ENC = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder BASE64_URL_DEC = Base64.getUrlDecoder();
 
@@ -125,7 +128,7 @@ public class OAuthClientRegistry {
 
         String clientName = "MCP Client";
         if (requestBody.has("client_name") && requestBody.get("client_name").isJsonPrimitive()) {
-            String rawName = requestBody.get("client_name").getAsString().trim();
+            String rawName = CONTROL_CHARS.matcher(requestBody.get("client_name").getAsString()).replaceAll("").trim();
             if (!rawName.isEmpty()) {
                 clientName = rawName.length() > MAX_CLIENT_NAME_LENGTH
                         ? rawName.substring(0, MAX_CLIENT_NAME_LENGTH)
@@ -159,7 +162,7 @@ public class OAuthClientRegistry {
     }
 
     public static RegisteredClient resolveClient(String clientId, String signingSecret) {
-        if (clientId == null || !clientId.startsWith(CLIENT_ID_PREFIX)) {
+        if (clientId == null || clientId.length() > MAX_CLIENT_ID_LENGTH || !clientId.startsWith(CLIENT_ID_PREFIX)) {
             return null;
         }
         String remainder = clientId.substring(CLIENT_ID_PREFIX.length());
@@ -242,10 +245,16 @@ public class OAuthClientRegistry {
         }
 
         if ("https".equals(lowerScheme)) {
-            return uri.getHost() != null && !uri.getHost().isBlank() && uri.getUserInfo() == null;
+            int port = uri.getPort();
+            return uri.getHost() != null && !uri.getHost().isBlank()
+                    && uri.getUserInfo() == null
+                    && (port == -1 || (port >= 1 && port <= 65535));
         }
         if ("http".equals(lowerScheme)) {
-            return isLoopbackHost(uri.getHost()) && uri.getUserInfo() == null;
+            int port = uri.getPort();
+            return isLoopbackHost(uri.getHost())
+                    && uri.getUserInfo() == null
+                    && (port == -1 || (port >= 1 && port <= 65535));
         }
 
         // Custom desktop / native app scheme (e.g. vscode://, cursor://, claude://, com.example.app:/cb)

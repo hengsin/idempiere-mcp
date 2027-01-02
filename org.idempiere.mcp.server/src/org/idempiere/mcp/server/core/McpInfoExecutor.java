@@ -25,9 +25,6 @@
 **********************************************************************/
 package org.idempiere.mcp.server.core;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-
 import org.idempiere.mcp.server.client.RestApiClient;
 
 import com.google.gson.JsonElement;
@@ -36,76 +33,69 @@ import com.google.gson.JsonObject;
 public class McpInfoExecutor {
 
     public static String list_info_windows(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String filter = args.has("filter") ? args.get("filter").getAsString() : "";
+        return McpExecutorUtils.execute(id, "List Info Windows", () -> {
+            String filter = McpExecutorUtils.getOptionalString(args, "filter");
             String path = "/infos"
-                    + (!filter.isEmpty() ? "?$filter=" + URLEncoder.encode(filter, StandardCharsets.UTF_8) : "");
+                    + (!filter.isEmpty() ? "?$filter=" + McpExecutorUtils.encodeQueryValue(filter) : "");
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "List Info Windows Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_info_window_data(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String infoSlug = McpExecutorUtils.slugify(args.get("infoSlug").getAsString());
-            String parameters = args.has("parameters") ? args.get("parameters").getAsString() : "";
-            String whereClause = args.has("where_clause") ? args.get("where_clause").getAsString() : "";
-            String orderBy = args.has("order_by") ? args.get("order_by").getAsString() : "";
-            int pageNo = args.has("page_no") ? args.get("page_no").getAsInt() : 0;
+        return McpExecutorUtils.execute(id, "Get Info Window Data", () -> {
+            String infoSlug = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "infoSlug")), "infoSlug");
+            String parameters = McpExecutorUtils.getOptionalString(args, "parameters");
+            String whereClause = McpExecutorUtils.getOptionalString(args, "where_clause");
+            String orderBy = McpExecutorUtils.getOptionalString(args, "order_by");
+            int pageNo = McpExecutorUtils.getOptionalInt(args, "page_no", 0);
 
-            StringBuilder sb = new StringBuilder("/infos/").append(URLEncoder.encode(infoSlug, StandardCharsets.UTF_8))
-                    .append("?");
+            StringBuilder sb = new StringBuilder("/infos/").append(infoSlug).append("?");
             sb.append("$page_no=").append(pageNo);
 
             if (!parameters.isEmpty()) {
-                sb.append("&$parameters=").append(URLEncoder.encode(parameters, StandardCharsets.UTF_8));
+                sb.append("&$parameters=").append(McpExecutorUtils.encodeQueryValue(parameters));
             }
             if (!whereClause.isEmpty()) {
-                sb.append("&$where_clause=").append(URLEncoder.encode(whereClause, StandardCharsets.UTF_8));
+                sb.append("&$where_clause=").append(McpExecutorUtils.encodeQueryValue(whereClause));
             }
             if (!orderBy.isEmpty()) {
-                sb.append("&$order_by=").append(URLEncoder.encode(orderBy, StandardCharsets.UTF_8));
+                sb.append("&$order_by=").append(McpExecutorUtils.encodeQueryValue(orderBy));
             }
 
             JsonElement response = client.get(sb.toString(), token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Info Window Data Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_info_window_columns(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String infoSlug = McpExecutorUtils.slugify(args.get("infoSlug").getAsString());
-            String path = "/infos/" + URLEncoder.encode(infoSlug, StandardCharsets.UTF_8) + "/columns";
+        return McpExecutorUtils.execute(id, "Get Info Window Columns", () -> {
+            String infoSlug = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "infoSlug")), "infoSlug");
+            String path = "/infos/" + infoSlug + "/columns";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Info Window Columns Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_info_window_processes(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String infoSlug = McpExecutorUtils.slugify(args.get("infoSlug").getAsString());
-            String path = "/infos/" + URLEncoder.encode(infoSlug, StandardCharsets.UTF_8) + "/processes";
+        return McpExecutorUtils.execute(id, "Get Info Window Processes", () -> {
+            String infoSlug = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "infoSlug")), "infoSlug");
+            String path = "/infos/" + infoSlug + "/processes";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Info Window Processes Error: " + e.getMessage());
-        }
+        });
     }
 
     public static String get_info_window_related_infos(String id, JsonObject args, String token, RestApiClient client) {
-        try {
-            String infoSlug = McpExecutorUtils.slugify(args.get("infoSlug").getAsString());
-            String path = "/infos/" + URLEncoder.encode(infoSlug, StandardCharsets.UTF_8) + "/relateds";
+        return McpExecutorUtils.execute(id, "Get Info Window Related Infos", () -> {
+            String infoSlug = McpExecutorUtils.encodePathSegment(
+                    McpExecutorUtils.slugify(McpExecutorUtils.getRequiredString(args, "infoSlug")), "infoSlug");
+            String path = "/infos/" + infoSlug + "/relateds";
             JsonElement response = client.get(path, token);
             return McpExecutorUtils.wrapJsonContent(id, response);
-        } catch (Exception e) {
-            return McpExecutorUtils.wrapToolError(id, "Get Info Window Related Infos Error: " + e.getMessage());
-        }
+        });
     }
 }

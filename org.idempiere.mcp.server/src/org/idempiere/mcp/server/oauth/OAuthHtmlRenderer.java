@@ -70,7 +70,8 @@ public class OAuthHtmlRenderer {
             + ".actions{display:flex;gap:10px;margin-top:8px}"
             + ".actions .btn{flex:1}"
             + ".user-pill{font-size:12px;color:#334155;background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;"
-            + "padding:6px 10px;margin-bottom:14px}";
+            + "padding:6px 10px;margin-bottom:14px}"
+            + ".cancel-form{margin-top:10px}";
 
     public static void writeHtml(HttpServletResponse resp, int statusCode, String html, String nonce) throws IOException {
         resp.setStatus(statusCode);
@@ -143,7 +144,7 @@ public class OAuthHtmlRenderer {
         sb.append("</div>");
         sb.append("</form>");
 
-        sb.append("<form method=\"post\" action=\"/mcp/oauth/consent\" style=\"margin-top:10px\">");
+        sb.append("<form method=\"post\" action=\"/mcp/oauth/consent\" class=\"cancel-form\">");
         sb.append("<input type=\"hidden\" name=\"flow_id\" value=\"").append(escapeHtml(flow.flowId)).append("\">");
         sb.append("<input type=\"hidden\" name=\"csrf_token\" value=\"").append(escapeHtml(flow.csrfToken)).append("\">");
         sb.append("<input type=\"hidden\" name=\"decision\" value=\"deny\">");

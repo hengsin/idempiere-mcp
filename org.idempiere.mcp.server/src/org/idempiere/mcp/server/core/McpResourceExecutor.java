@@ -25,9 +25,10 @@
 **********************************************************************/
 package org.idempiere.mcp.server.core;
 
-import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 
+import org.idempiere.mcp.server.client.McpApiException;
 import org.idempiere.mcp.server.client.RestApiClient;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -36,22 +37,36 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 public class McpResourceExecutor {
-    
+
     private static final Gson gson = new GsonBuilder().setPrettyPrinting().create();
 
     public static String listModels(String id, String token, RestApiClient client) {
         try {
             JsonElement resp = client.get("/models", token);
             return wrap(id, "idempiere://metadata/models", resp);
-        } catch (Exception e) { return McpServiceImpl.createError(id, -32000, e.getMessage()); }
+        } catch (McpApiException e) {
+            if (e.getStatusCode() == 401 && McpExecutorUtils.isPropagateUnauthorized()) {
+                throw new McpExecutorUtils.UnauthorizedApiException(e.getMessage(), e);
+            }
+            return McpServiceImpl.createError(id, -32000, e.getMessage());
+        } catch (Exception e) {
+            return McpServiceImpl.createError(id, -32000, e.getMessage());
+        }
     }
 
     public static String listProcesses(String id, String token, RestApiClient client) {
         try {
-            String filter = urlEncode("IsActive eq true");
+            String filter = URLEncoder.encode("IsActive eq true", StandardCharsets.UTF_8);
             JsonElement resp = client.get("/processes?$filter=" + filter, token);
             return wrap(id, "idempiere://metadata/processes", resp);
-        } catch (Exception e) { return McpServiceImpl.createError(id, -32000, e.getMessage()); }
+        } catch (McpApiException e) {
+            if (e.getStatusCode() == 401 && McpExecutorUtils.isPropagateUnauthorized()) {
+                throw new McpExecutorUtils.UnauthorizedApiException(e.getMessage(), e);
+            }
+            return McpServiceImpl.createError(id, -32000, e.getMessage());
+        } catch (Exception e) {
+            return McpServiceImpl.createError(id, -32000, e.getMessage());
+        }
     }
 
     private static String wrap(String id, String uri, JsonElement json) {
@@ -59,19 +74,13 @@ public class McpResourceExecutor {
         item.addProperty("uri", uri);
         item.addProperty("mimeType", "application/json");
         item.addProperty("text", gson.toJson(json));
-        
-        JsonArray contents = new JsonArray(); contents.add(item);
-        JsonObject res = new JsonObject(); res.add("contents", contents);
+
+        JsonArray contents = new JsonArray();
+        contents.add(item);
+        JsonObject res = new JsonObject();
+        res.add("contents", contents);
         res.addProperty("ttlMs", 300000L);
         res.addProperty("cacheScope", "private");
         return McpServiceImpl.createSuccess(id, res);
-    }
-    
-    private static String urlEncode(String value) {
-        try {
-            return URLEncoder.encode(value, "UTF-8");
-        } catch (UnsupportedEncodingException e) {
-            throw new RuntimeException("UTF-8 encoding not supported", e);
-        }
     }
 }
